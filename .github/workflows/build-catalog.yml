@@ -1,0 +1,70 @@
+name: Build and Publish Lume Wallpaper Catalog
+
+on:
+  schedule:
+    # Run daily at 03:30 UTC (11:30 Beijing Time)
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install -r requirements.txt
+
+      - name: Restore cached Apple Aerial thumbnails from gh-pages
+        continue-on-error: true
+        run: |
+          mkdir -p dist/thumbs
+          git fetch origin gh-pages --depth=1 || true
+          git checkout origin/gh-pages -- thumbs || true
+          if [ -d thumbs ]; then
+            cp -rn thumbs/. dist/thumbs/ || true
+            rm -rf thumbs
+          fi
+
+      - name: Build 4K wallpaper catalog
+        env:
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LUME_PUBLIC_BASE_URL: https://cdn.jsdelivr.net/gh/${{ github.repository }}@gh-pages
+        run: |
+          python3 scripts/build_catalog.py --out-dir dist
+
+      - name: Validate generated JSON files
+        run: |
+          python3 - << 'EOF'
+          import json, pathlib
+          for name in ("videos.json", "images.json", "manifest.json"):
+              p = pathlib.Path("dist") / name
+              assert p.exists(), f"Missing {name}"
+              data = json.loads(p.read_text(encoding="utf-8"))
+              if name != "manifest.json":
+                  assert isinstance(data.get("wallpapers"), list), f"Invalid schema in {name}"
+                  print(f"{name}: {len(data['wallpapers'])} items")
+          EOF
+
+      - name: Deploy dist/ to gh-pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./dist
+          publish_branch: gh-pages
+          force_orphan: true
+          commit_message: "chore(catalog): update 4K wallpaper index"
