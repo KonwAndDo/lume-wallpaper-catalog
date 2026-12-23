@@ -103,6 +103,8 @@ MIN_VIDEO_DURATION_SEC = float(os.getenv("MIN_VIDEO_DURATION_SEC", "3.0"))
 VERIFY_VIDEO_WORKERS = max(1, int(os.getenv("VERIFY_VIDEO_WORKERS", "3")))
 REVERIFY_EXISTING_VIDEOS = os.getenv("REVERIFY_EXISTING_VIDEOS", "0") == "1"
 MAX_VIDEO_DURATION_SEC = float(os.getenv("MAX_VIDEO_DURATION_SEC", "120.0"))
+# Duration is intentionally unrestricted by default (4K resolution + bitrate gates remain strict).
+ENFORCE_VIDEO_DURATION = os.getenv("ENFORCE_VIDEO_DURATION", "0") == "1"
 
 MOTIONBGS_PAGES = int(os.getenv("MOTIONBGS_PAGES", "30"))
 MYLIVE_PAGES = int(os.getenv("MYLIVE_PAGES", "15"))
@@ -114,6 +116,12 @@ PLAYWRIGHT_MAX_POSTS_PER_SOURCE = int(os.getenv("PLAYWRIGHT_MAX_POSTS_PER_SOURCE
 PLAYWRIGHT_NAV_TIMEOUT_MS = int(os.getenv("PLAYWRIGHT_NAV_TIMEOUT_MS", "45000"))
 
 SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+ALLOW_DOCUMENTARY_STATIC = os.getenv("ALLOW_DOCUMENTARY_STATIC", "0") == "1"
+# High-resolution real-life snapshot / documentary photo sources (Bing daily, Wikimedia
+# Featured, Windows Spotlight) are excluded by default: technically 4K but often casual
+# snapshots that do not belong in a curated wallpaper catalog.
+DOCUMENTARY_STATIC_HOSTS = {"www.bing.com", "bing.com", "upload.wikimedia.org", "commons.wikimedia.org"}
+DOCUMENTARY_STATIC_ID_PREFIXES = ("bing-", "wmc-", "spotlight-")
 
 # Hosts allowed by core/wallpaper/catalog.cpp NormalizeOfficialUrl
 ALLOWED_IMAGE_HOSTS = {
@@ -154,6 +162,18 @@ def safe_id(prefix: str, raw: str) -> str:
     if not cleaned:
         cleaned = "item"
     return f"{prefix}-{cleaned}"[:96].rstrip("-.")
+
+
+def is_curated_static_source(item: dict[str, Any]) -> bool:
+    """Curated-source policy: all sources still must pass the strict 4K quality gate."""
+    if ALLOW_DOCUMENTARY_STATIC:
+        return True
+    host = (urllib.parse.urlparse(str(item.get("downloadUrl") or "")).hostname or "").lower()
+    if host in DOCUMENTARY_STATIC_HOSTS:
+        return False
+    if str(item.get("id") or "").lower().startswith(DOCUMENTARY_STATIC_ID_PREFIXES):
+        return False
+    return True
 
 
 def is_valid_native_4k_image(item: dict[str, Any]) -> bool:
@@ -457,9 +477,10 @@ def passes_video_quality(meta: dict[str, Any] | None) -> bool:
     ratio = width / float(height)
     if ratio < MIN_ASPECT_RATIO or ratio > MAX_ASPECT_RATIO:
         return False
-    duration = meta.get("duration", 0.0)
-    if duration > 0.0 and (duration < MIN_VIDEO_DURATION_SEC or duration > MAX_VIDEO_DURATION_SEC):
-        return False
+    if ENFORCE_VIDEO_DURATION:
+        duration = meta.get("duration", 0.0)
+        if duration > 0.0 and (duration < MIN_VIDEO_DURATION_SEC or duration > MAX_VIDEO_DURATION_SEC):
+            return False
     fps = meta.get("fps", 0.0)
     if fps > 0.0 and fps < MIN_VIDEO_FPS:
         return False
@@ -2035,15 +2056,18 @@ def main() -> int:
     # 2. Static native-4K catalog (high-volume multi-source + incremental carry-over)
     existing_images = load_existing_catalog(
         os.getenv("EXISTING_IMAGES_JSON", "").strip(),
-        is_valid_native_4k_image,
+        lambda item: is_valid_native_4k_image(item) and is_curated_static_source(item),
     )
     seen_ids = {str(item["id"]) for item in existing_images}
 
-    bing_items = fetch_bing_uhd(existing_ids=seen_ids)
-    seen_ids.update(item["id"] for item in bing_items)
-
-    spotlight_items = fetch_windows_spotlight_4k(existing_ids=seen_ids)
-    seen_ids.update(item["id"] for item in spotlight_items)
+    if ALLOW_DOCUMENTARY_STATIC:
+        bing_items = fetch_bing_uhd(existing_ids=seen_ids)
+        seen_ids.update(item["id"] for item in bing_items)
+        spotlight_items = fetch_windows_spotlight_4k(existing_ids=seen_ids)
+        seen_ids.update(item["id"] for item in spotlight_items)
+    else:
+        bing_items, spotlight_items = [], []
+        print("[info] Curated static policy: excluding real-life snapshot sources (Bing/Wikimedia/Spotlight)")
 
     konachan_items = fetch_konachan_4k(max_items=1200, existing_ids=seen_ids)
     seen_ids.update(item["id"] for item in konachan_items)
@@ -2057,8 +2081,11 @@ def main() -> int:
     pexels_items = fetch_pexels_photos_4k(max_items=600, existing_ids=seen_ids)
     seen_ids.update(item["id"] for item in pexels_items)
 
-    wikimedia_items = fetch_wikimedia_featured_4k(max_items=1200, existing_ids=seen_ids)
-    seen_ids.update(item["id"] for item in wikimedia_items)
+    if ALLOW_DOCUMENTARY_STATIC:
+        wikimedia_items = fetch_wikimedia_featured_4k(max_items=1200, existing_ids=seen_ids)
+        seen_ids.update(item["id"] for item in wikimedia_items)
+    else:
+        wikimedia_items = []
 
     current_count = (
         len(existing_images) + len(bing_items) + len(spotlight_items)
