@@ -118,7 +118,6 @@ ALLOWED_IMAGE_HOSTS = {
     "bing.com",
     "upload.wikimedia.org",
     "commons.wikimedia.org",
-    "thumb.wikimedia.org",
     "img-s-msn-com.akamaized.net",
     "img-s.msn.com",
     "assets.msn.com",
@@ -148,7 +147,7 @@ def safe_id(prefix: str, raw: str) -> str:
     cleaned = SAFE_ID_RE.sub("-", raw.strip()).strip("-.")
     if not cleaned:
         cleaned = "item"
-    return f"{prefix}-{cleaned}"[:96]
+    return f"{prefix}-{cleaned}"[:96].rstrip("-.")
 
 
 def is_valid_native_4k_image(item: dict[str, Any]) -> bool:
@@ -160,7 +159,7 @@ def is_valid_native_4k_image(item: dict[str, Any]) -> bool:
         if not u.startswith("https://"):
             return False
         h = (urllib.parse.urlparse(u).hostname or "").lower()
-        return h in ALLOWED_IMAGE_HOSTS or h.endswith(".4kwallpapers.com") or h.endswith(".wikimedia.org")
+        return h in ALLOWED_IMAGE_HOSTS or h.endswith(".4kwallpapers.com")
 
     if not _allowed_img_url(url):
         return False
@@ -1363,6 +1362,10 @@ def fetch_wikimedia_featured_4k(max_items: int = 1200, existing_ids: set[str] | 
                 size_bytes = int(info.get("size") or 0)
                 raw_url = str(info.get("url") or "")
                 thumb_url = str(info.get("thumburl") or raw_url)
+                # The API returns thumbnails on thumb.wikimedia.org, which older
+                # clients reject; upload.wikimedia.org serves the same thumb path.
+                if thumb_url.startswith("https://thumb.wikimedia.org/"):
+                    thumb_url = "https://upload.wikimedia.org/" + thumb_url[len("https://thumb.wikimedia.org/"):]
                 wid = safe_id("wmc", str(page_key))
                 if wid in seen:
                     continue
@@ -1549,6 +1552,162 @@ def verify_videos(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return verified
 
 
+# ---- Client contract gate ----------------------------------------------------
+# Mirrors core/wallpaper/catalog.cpp NormalizeOfficialUrl + ParseManifestWallpapersObject.
+# The client rejects the entire manifest when a single item is invalid, so every
+# published item must satisfy the consumer contract before it is written out.
+CLIENT_EXACT_HOSTS = {
+    "cdn.jsdelivr.net", "raw.githubusercontent.com", "sylvan.apple.com",
+    "wallhaven.cc", "w.wallhaven.cc", "th.wallhaven.cc", "motionbgs.com",
+    "moewalls.com", "go.moewalls.com", "pixabay.com", "cdn.pixabay.com",
+    "i.vimeocdn.com", "www.bing.com", "bing.com", "commons.wikimedia.org",
+    "upload.wikimedia.org", "thumb.wikimedia.org", "wallpapers.liaskos.eu",
+    "4kwallpapers.com", "img-s-msn-com.akamaized.net", "img-s.msn.com",
+    "assets.msn.com", "desktophut.com", "mylivewallpapers.com",
+    "wallpaperwaifu.com", "images.unsplash.com", "images.pexels.com",
+    "konachan.com", "konachan.net",
+}
+CLIENT_HOST_SUFFIXES = (
+    ".github.io", ".motionbgs.com", ".moewalls.com", ".pixabay.com",
+    ".4kwallpapers.com", ".desktophut.com", ".mylivewallpapers.com", ".wallpaperwaifu.com",
+)
+CLIENT_VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi"}
+CLIENT_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"}
+CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def client_safe_id(value: str) -> bool:
+    if not value or len(value) > 96 or value in (".", "..") or value.endswith("."):
+        return False
+    if not CLIENT_ID_RE.match(value):
+        return False
+    base = value.split(".", 1)[0].lower()
+    if base in ("con", "prn", "aux", "nul") or re.fullmatch(r"(?:com|lpt)[1-9]", base):
+        return False
+    return True
+
+
+def client_normalized_url(value: str) -> str:
+    if not value or len(value) > 4096 or any(ch in value for ch in "\\\r\n\t#"):
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return ""
+    if "://" not in value:
+        return ""
+    scheme, rest = value.split("://", 1)
+    scheme = scheme.lower()
+    slash = rest.find("/")
+    if slash < 0:
+        return ""
+    authority = rest[:slash].lower()
+    if not authority or "@" in authority:
+        return ""
+    if ":" in authority:
+        if not (authority.endswith(":443") and scheme == "https"):
+            return ""
+        authority = authority.rsplit(":", 1)[0]
+    allowed = authority in CLIENT_EXACT_HOSTS or any(
+        authority.endswith(sfx) and len(authority) > len(sfx) for sfx in CLIENT_HOST_SUFFIXES
+    )
+    if not allowed:
+        return ""
+    if scheme == "http":
+        scheme = "https"
+    if scheme != "https":
+        return ""
+    suffix = rest[slash:]
+    path = suffix.split("?", 1)[0]
+    if re.search(r"%(?![0-9A-Fa-f]{2})", path):
+        return ""
+    decoded = urllib.parse.unquote(path)
+    for part in decoded.split("/"):
+        if part in (".", ".."):
+            return ""
+    return f"https://{authority}{suffix}"
+
+
+def client_media_extension(url: str) -> str:
+    u = url.split("?", 1)[0].split("#", 1)[0]
+    for prefix in (
+        "https://motionbgs.com/dl/", "https://moewalls.com/", "https://go.moewalls.com/",
+        "https://pixabay.com/videos/", "https://cdn.pixabay.com/video/",
+        "https://mylivewallpapers.com/", "https://wallpaperwaifu.com/",
+    ):
+        if u.startswith(prefix):
+            return ".mp4"
+    for prefix in (
+        "https://www.bing.com/th", "https://bing.com/th", "https://img-s-msn-com.akamaized.net/",
+        "https://img-s.msn.com/", "https://assets.msn.com/", "https://images.unsplash.com/",
+    ):
+        if u.startswith(prefix):
+            return ".jpg"
+    dot = u.rfind(".")
+    if dot < 0 or "/" in u[dot:]:
+        return ""
+    ext = u[dot:].lower()
+    return ext if ext in (CLIENT_VIDEO_EXTS | CLIENT_IMAGE_EXTS) else ""
+
+
+def enforce_client_contract(items: list[dict[str, Any]], expect_video: bool, label: str) -> list[dict[str, Any]]:
+    kept: list[dict[str, Any]] = []
+    dropped: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for item in items:
+        iid = str(item.get("id") or "")
+        reason = ""
+        if not client_safe_id(iid):
+            reason = "id"
+        elif iid.lower() in seen:
+            reason = "duplicate-id"
+        title = str(item.get("displayName") or item.get("title") or iid)
+        if not reason and len(title) > 512:
+            item = dict(item)
+            item["displayName"] = title[:512]
+        if not reason and not client_normalized_url(str(item.get("downloadUrl") or "")):
+            reason = "media-url"
+        thumb = ""
+        for key in ("previewThumbnailUrl", "thumbnailUrl", "heroThumbnailUrl"):
+            if str(item.get(key) or ""):
+                thumb = str(item.get(key))
+                break
+        if not reason and thumb and not client_normalized_url(thumb):
+            reason = "thumbnail-url"
+        hero = str(item.get("heroThumbnailUrl") or "")
+        if not reason and hero and not client_normalized_url(hero):
+            reason = "hero-url"
+        preview = str(item.get("previewUrl") or "")
+        if not reason and preview and not client_normalized_url(preview):
+            reason = "preview-url"
+        if not reason:
+            ext = client_media_extension(client_normalized_url(str(item.get("downloadUrl") or "")))
+            if not ext or (ext in CLIENT_VIDEO_EXTS) != expect_video:
+                reason = "media-kind"
+        if not reason:
+            for key, maximum in (("width", 32768), ("height", 32768), ("sizeBytes", 1024 ** 3)):
+                value = item.get(key)
+                if value is None:
+                    continue
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > maximum:
+                    reason = key
+                    break
+        if not reason:
+            sha = str(item.get("sha256") or "").lower()
+            if sha.startswith("sha256:"):
+                sha = sha[7:]
+            if sha and not re.fullmatch(r"[0-9a-f]{64}", sha):
+                reason = "sha256"
+        if reason:
+            dropped.append((iid, reason))
+            continue
+        seen.add(iid.lower())
+        kept.append(item)
+    if dropped:
+        print(f"[warn] {label}: dropped {len(dropped)} items failing client contract: {dropped[:8]}",
+              file=sys.stderr)
+    print(f"[info] {label}: {len(kept)} items pass client contract")
+    return kept
+
+
 def main() -> int:
     out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("dist")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1643,6 +1802,9 @@ def main() -> int:
                 break
         if len(merged_images) >= MAX_STATIC_IMAGES:
             break
+
+    merged_videos = enforce_client_contract(merged_videos, True, "videos.json")
+    merged_images = enforce_client_contract(merged_images, False, "images.json")
 
     (out_dir / "videos.json").write_text(
         json.dumps({"wallpapers": merged_videos}, ensure_ascii=False, indent=2),
