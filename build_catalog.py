@@ -83,9 +83,9 @@ STRICT_VIDEO_VERIFY = os.getenv("STRICT_VIDEO_VERIFY", "1") != "0"
 ENABLE_LOOP_CHECK = os.getenv("ENABLE_LOOP_CHECK", "1") != "0" and shutil.which("ffmpeg") is not None
 MAX_LOOP_FRAME_DIFF = float(os.getenv("MAX_LOOP_FRAME_DIFF", "0.18"))
 ENABLE_SHARPNESS_CHECK = os.getenv("ENABLE_SHARPNESS_CHECK", "1") != "0" and shutil.which("ffmpeg") is not None
-MAX_FAKE_4K_PSNR_DB = float(os.getenv("MAX_FAKE_4K_PSNR_DB", "41.5"))
-MIN_HEVC_BITRATE_BPS = int(os.getenv("MIN_HEVC_BITRATE_BPS", "10000000"))
-MIN_H264_BITRATE_BPS = int(os.getenv("MIN_H264_BITRATE_BPS", "14000000"))
+MAX_FAKE_4K_PSNR_DB = float(os.getenv("MAX_FAKE_4K_PSNR_DB", "42.0"))
+MIN_HEVC_BITRATE_BPS = int(os.getenv("MIN_HEVC_BITRATE_BPS", "6000000"))
+MIN_H264_BITRATE_BPS = int(os.getenv("MIN_H264_BITRATE_BPS", "8000000"))
 MIN_VIDEO_FPS = float(os.getenv("MIN_VIDEO_FPS", "23.9"))
 MIN_VIDEO_DURATION_SEC = float(os.getenv("MIN_VIDEO_DURATION_SEC", "3.0"))
 MAX_VIDEO_DURATION_SEC = float(os.getenv("MAX_VIDEO_DURATION_SEC", "120.0"))
@@ -107,6 +107,7 @@ ALLOWED_IMAGE_HOSTS = {
     "bing.com",
     "upload.wikimedia.org",
     "commons.wikimedia.org",
+    "thumb.wikimedia.org",
     "img-s-msn-com.akamaized.net",
     "img-s.msn.com",
     "assets.msn.com",
@@ -144,9 +145,18 @@ def is_valid_native_4k_image(item: dict[str, Any]) -> bool:
     url = str(item.get("downloadUrl") or "")
     if not url.startswith("https://"):
         return False
-    host = (urllib.parse.urlparse(url).hostname or "").lower()
-    if host not in ALLOWED_IMAGE_HOSTS and not host.endswith(".4kwallpapers.com"):
+    def _allowed_img_url(u: str) -> bool:
+        if not u.startswith("https://"):
+            return False
+        h = (urllib.parse.urlparse(u).hostname or "").lower()
+        return h in ALLOWED_IMAGE_HOSTS or h.endswith(".4kwallpapers.com") or h.endswith(".wikimedia.org")
+
+    if not _allowed_img_url(url):
         return False
+    for extra_key in ("thumbnailUrl", "heroThumbnailUrl"):
+        extra_u = str(item.get(extra_key) or "")
+        if extra_u and not _allowed_img_url(extra_u):
+            return False
     # Reject known thumbnail/resized paths (e.g. legacy 4kwallpapers thumbs_3t)
     if "/thumbs_3t/" in url or "/thumbs_2t/" in url:
         return False
@@ -253,13 +263,32 @@ def referer_for_url(url: str) -> str | None:
     return None
 
 
+import http.cookiejar
+
+try:
+    import cloudscraper as _cloudscraper  # type: ignore
+    _SCRAPER = _cloudscraper.create_scraper(browser={"browser": "chrome", "platform": "windows", "desktop": True})
+except Exception:
+    _SCRAPER = None
+
+_COOKIE_JAR = http.cookiejar.CookieJar()
+_URL_OPENER = urllib.request.build_opener(
+    urllib.request.HTTPCookieProcessor(_COOKIE_JAR),
+    urllib.request.HTTPRedirectHandler(),
+)
+
+
 def http_get_text(
     url: str,
     headers: dict[str, str] | None = None,
     timeout: int = 25,
     max_retries: int = 3,
 ) -> str:
-    req_headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+    req_headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
     ref = referer_for_url(url)
     if ref:
         req_headers["Referer"] = ref
@@ -267,9 +296,22 @@ def http_get_text(
         req_headers.update(headers)
     last_exc: Exception | None = None
     for attempt in range(max_retries):
-        req = urllib.request.Request(url, headers=req_headers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if _SCRAPER is not None:
+                resp = _SCRAPER.get(url, headers=req_headers, timeout=timeout, allow_redirects=True)
+                if resp.status_code == 429:
+                    retry_after = resp.headers.get("Retry-After")
+                    wait_sec = float(retry_after) if (retry_after and retry_after.isdigit()) else (10.0 * (attempt + 1))
+                    print(f"[warn] HTTP 429 on {url[:80]}..., sleeping {wait_sec:.1f}s", file=sys.stderr)
+                    time.sleep(wait_sec)
+                    continue
+                if resp.status_code in (500, 502, 503, 504) and attempt + 1 < max_retries:
+                    time.sleep(2.5 * (attempt + 1))
+                    continue
+                resp.raise_for_status()
+                return resp.text
+            req = urllib.request.Request(url, headers=req_headers)
+            with _URL_OPENER.open(req, timeout=timeout) as resp:
                 return resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             last_exc = exc
@@ -337,9 +379,17 @@ def ffprobe_remote_video(url: str) -> dict[str, Any] | None:
         "-of", "json",
         url,
     ])
+    for probe_attempt in range(2):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=22, check=False)
+            if proc.returncode == 0 and proc.stdout.strip():
+                break
+        except Exception:
+            proc = None
+        if probe_attempt == 0:
+            time.sleep(1.5)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
-        if proc.returncode != 0 or not proc.stdout.strip():
+        if proc is None or proc.returncode != 0 or not proc.stdout.strip():
             return None
         data = json.loads(proc.stdout)
         streams = data.get("streams") or []
@@ -535,7 +585,8 @@ def fetch_motionbgs_4k(pages: int = MOTIONBGS_PAGES) -> list[dict[str, Any]]:
         ("https://motionbgs.com/tag:games/page/{page}/", "https://motionbgs.com/tag:games/", cat_pages),
         ("https://motionbgs.com/tag:abstract/page/{page}/", "https://motionbgs.com/tag:abstract/", max(2, cat_pages // 2)),
         ("https://motionbgs.com/tag:cars/page/{page}/", "https://motionbgs.com/tag:cars/", max(2, cat_pages // 2)),
-        ("https://motionbgs.com/popular/page/{page}/", "https://motionbgs.com/popular/", max(2, pages // 3)),
+        ("https://motionbgs.com/tag:pixel-art/page/{page}/", "https://motionbgs.com/tag:pixel-art/", max(2, cat_pages // 2)),
+        ("https://motionbgs.com/page/{page}/", "https://motionbgs.com/", max(2, pages // 4)),
     ]
     for tpl, first_url, max_p in feeds:
         consecutive_failures = 0
@@ -553,7 +604,7 @@ def fetch_motionbgs_4k(pages: int = MOTIONBGS_PAGES) -> list[dict[str, Any]]:
             found_any = False
             for raw_id, filename in pattern.findall(html):
                 found_any = True
-                wid = safe_id("motionbgs", raw_id)
+                wid = safe_id("mbg", raw_id)
                 if wid in seen:
                     continue
                 seen.add(wid)
@@ -580,7 +631,7 @@ def fetch_mylivewallpapers_4k(pages: int = MYLIVE_PAGES) -> list[dict[str, Any]]
     """MyLiveWallpapers 4K seamless-loop live wallpapers (anime/cyberpunk/fantasy/3D)."""
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
-    post_re = re.compile(r'href="(https://mylivewallpapers\.com/[a-z0-9-]+/[a-z0-9-]+-live-wallpaper/)"', re.I)
+    post_re = re.compile(r'href="(https://(?:www\.)?mylivewallpapers\.com/[a-z0-9-]+/[a-z0-9-]+(?:-live-wallpaper)?/)"', re.I)
     mp4_re = re.compile(r'(https://[a-z0-9.-]*mylivewallpapers\.com/[^"\'\s<>]+\.mp4)', re.I)
     img_re = re.compile(r'<meta\s+property="og:image"\s+content="([^"]+)"', re.I)
     title_re = re.compile(r'<meta\s+property="og:title"\s+content="([^"]+)"', re.I)
@@ -654,7 +705,7 @@ def fetch_moewalls_4k(pages: int = MOEWALLS_PAGES) -> list[dict[str, Any]]:
     """MoeWalls native 3840x2160 live wallpapers (gracefully skips if Cloudflare blocks)."""
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
-    post_re = re.compile(r'href="(https://moewalls\.com/[a-z0-9-]+/[a-z0-9-]+-live-wallpaper/)"', re.I)
+    post_re = re.compile(r'href="(https://(?:www\.)?moewalls\.com/[a-z0-9-]+/[a-z0-9-]+(?:-live-wallpaper)?/)"', re.I)
     video_re = re.compile(r'(https://(?:go\.)?moewalls\.com/[^"\'\s<>]+\.mp4)', re.I)
     img_re = re.compile(r'<meta\s+property="og:image"\s+content="([^"]+)"', re.I)
     title_re = re.compile(r'<meta\s+property="og:title"\s+content="([^"]+)"', re.I)
@@ -726,7 +777,7 @@ def fetch_desktophut_4k(pages: int = DESKTOPHUT_PAGES) -> list[dict[str, Any]]:
     """DesktopHut 4K MP4 live wallpapers (cdn.desktophut.com)."""
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
-    post_re = re.compile(r'href="(https://(?:www\.)?desktophut\.com/[a-z0-9-]+)"', re.I)
+    post_re = re.compile(r'href="((?:https://(?:www\.)?desktophut\.com)?/[a-z0-9][a-z0-9-]{4,})"', re.I)
     mp4_re = re.compile(r'(https://(?:cdn\.)?desktophut\.com/[^"\'\s<>]+\.mp4)', re.I)
     img_re = re.compile(r'<meta\s+property="og:image"\s+content="([^"]+)"', re.I)
     title_re = re.compile(r'<meta\s+property="og:title"\s+content="([^"]+)"', re.I)
@@ -744,8 +795,9 @@ def fetch_desktophut_4k(pages: int = DESKTOPHUT_PAGES) -> list[dict[str, Any]]:
                 print(f"[warn] DesktopHut {q} p{page} skipped: {exc}", file=sys.stderr)
                 break
             matches = [
-                u for u in post_re.findall(html)
-                if not any(skip in u.lower() for skip in ("/search", "/category", "/tag", "/page", "/login", "/register"))
+                (u if u.startswith("http") else "https://www.desktophut.com" + u)
+                for u in post_re.findall(html)
+                if not any(skip in u.lower() for skip in ("/search", "/category", "/tag", "/page", "/login", "/register", "/privacy", "/terms", "/contact", "/about", "/blog", "/upload"))
             ]
             if not matches:
                 break
@@ -1442,27 +1494,35 @@ def verify_videos(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not ENABLE_FFPROBE:
         return candidates
     verified: list[dict[str, Any]] = []
+    stats = {"probe_fail": 0, "quality_fail": 0, "non_loop": 0, "fake_4k_psnr": 0, "passed": 0}
 
-    def check(item: dict[str, Any]) -> dict[str, Any] | None:
+    def check(item: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
         meta = ffprobe_remote_video(item["downloadUrl"])
+        if not meta and STRICT_VIDEO_VERIFY:
+            return ("probe_fail", None)
         if not passes_video_quality(meta):
-            return None
+            return ("quality_fail", None)
         if not check_seamless_loop(item["downloadUrl"]):
-            return None
+            return ("non_loop", None)
         if not check_true_4k_sharpness(item["downloadUrl"], float(meta.get("duration", 0.0)) if meta else 0.0):
-            return None
+            return ("fake_4k_psnr", None)
         if meta:
             item["width"] = meta["width"]
             item["height"] = meta["height"]
             if meta["sizeBytes"] > 0:
                 item["sizeBytes"] = meta["sizeBytes"]
-        return item
+        return ("passed", item)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        for res in pool.map(check, candidates):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        for reason, res in pool.map(check, candidates):
+            stats[reason] += 1
             if res is not None:
                 verified.append(res)
-    print(f"[info] Verified true-4K high-bitrate seamless-loop videos: {len(verified)} / {len(candidates)}")
+    print(
+        f"[info] Verified true-4K seamless-loop videos: {len(verified)} / {len(candidates)} "
+        f"(probe_fail={stats['probe_fail']}, quality_fail={stats['quality_fail']}, "
+        f"non_loop={stats['non_loop']}, fake_4k_psnr={stats['fake_4k_psnr']})"
+    )
     return verified
 
 

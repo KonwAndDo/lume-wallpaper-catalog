@@ -23,6 +23,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install cloudscraper for Cloudflare/redirect-resilient fetching
+        run: pip install --quiet cloudscraper
+
       - name: Download existing catalogs for incremental merge
         continue-on-error: true
         run: |
@@ -45,9 +48,9 @@ jobs:
           ENABLE_LOOP_CHECK: "1"
           MAX_LOOP_FRAME_DIFF: "0.18"
           ENABLE_SHARPNESS_CHECK: "1"
-          MAX_FAKE_4K_PSNR_DB: "41.5"
-          MIN_HEVC_BITRATE_BPS: "10000000"
-          MIN_H264_BITRATE_BPS: "14000000"
+          MAX_FAKE_4K_PSNR_DB: "42.0"
+          MIN_HEVC_BITRATE_BPS: "6000000"
+          MIN_H264_BITRATE_BPS: "8000000"
           WALLPAPERWAIFU_PAGES: "8"
         run: python3 build_catalog.py dist
 
