@@ -15,8 +15,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ffmpeg & ffprobe for true-4K bitrate and seamless-loop verification
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install ffmpeg, ffprobe & WireGuard tools
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg wireguard-tools
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -25,6 +25,30 @@ jobs:
 
       - name: Install cloudscraper for Cloudflare/redirect-resilient fetching
         run: pip install --quiet cloudscraper
+      - name: Enable Cloudflare WARP proxy egress
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/wgcf https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_amd64
+          chmod +x /tmp/wgcf
+          cd /tmp
+          ./wgcf register --accept-tos >/tmp/wgcf-register.log 2>&1 || true
+          ./wgcf generate >/tmp/wgcf-generate.log 2>&1
+          sudo install -m 600 /tmp/wgcf-profile.conf /etc/wireguard/wgcf.conf
+          sudo wg-quick up wgcf
+          echo "--- egress trace ---"
+          curl -sS --max-time 20 https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|warp|loc)=' || true
+          echo "--- target reachability via WARP ---"
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          mbg=$(curl -sS -m 20 -o /dev/null -A "$UA" -w "%{http_code}" https://motionbgs.com/ || true)
+          mlw=$(curl -sS -m 20 -o /dev/null -A "$UA" -w "%{http_code}" https://mylivewallpapers.com/ || true)
+          wwf=$(curl -sS -m 20 -o /dev/null -A "$UA" -w "%{http_code}" https://wallpaperwaifu.com/ || true)
+          k4=$(curl -sS -m 20 -o /dev/null -A "$UA" -w "%{http_code}" https://4kwallpapers.com/most-popular-4k-wallpapers/ || true)
+          echo "motionbgs=$mbg mylivewallpapers=$mlw wallpaperwaifu=$wwf 4kwallpapers=$k4"
+          if [ "$mbg" != "200" ] && [ "$mlw" != "200" ] && [ "$wwf" != "200" ]; then
+            echo "WARP egress still blocked by all video sources"
+            exit 1
+          fi
+
 
       - name: Download existing catalogs for incremental merge
         continue-on-error: true

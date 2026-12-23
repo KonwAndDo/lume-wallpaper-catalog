@@ -67,6 +67,17 @@ USER_AGENT = (
 )
 WIKIMEDIA_USER_AGENT = "LumeDesktopCatalogBuilder/1.1.7 (https://github.com/KonwAndDo/lume-wallpaper-catalog)"
 
+def _network_proxy() -> str:
+    """Optional outbound HTTP proxy for all HTTP fetches and ffprobe/ffmpeg requests."""
+    for name in ("LUME_FETCH_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return ""
+
+
+NETWORK_PROXY = _network_proxy()
+
 MIN_WIDTH = 3840
 MIN_HEIGHT = 2160
 MIN_ASPECT_RATIO = 1.45   # Desktop landscape floor (excludes 4:3 / portrait)
@@ -272,10 +283,13 @@ except Exception:
     _SCRAPER = None
 
 _COOKIE_JAR = http.cookiejar.CookieJar()
-_URL_OPENER = urllib.request.build_opener(
+_URL_OPENER_HANDLERS = [
     urllib.request.HTTPCookieProcessor(_COOKIE_JAR),
     urllib.request.HTTPRedirectHandler(),
-)
+]
+if NETWORK_PROXY:
+    _URL_OPENER_HANDLERS.insert(0, urllib.request.ProxyHandler({"http": NETWORK_PROXY, "https": NETWORK_PROXY}))
+_URL_OPENER = urllib.request.build_opener(*_URL_OPENER_HANDLERS)
 
 
 def http_get_text(
@@ -298,7 +312,10 @@ def http_get_text(
     for attempt in range(max_retries):
         try:
             if _SCRAPER is not None:
-                resp = _SCRAPER.get(url, headers=req_headers, timeout=timeout, allow_redirects=True)
+                scraper_kwargs = {"headers": req_headers, "timeout": timeout, "allow_redirects": True}
+                if NETWORK_PROXY:
+                    scraper_kwargs["proxies"] = {"http": NETWORK_PROXY, "https": NETWORK_PROXY}
+                resp = _SCRAPER.get(url, **scraper_kwargs)
                 if resp.status_code == 429:
                     retry_after = resp.headers.get("Retry-After")
                     wait_sec = float(retry_after) if (retry_after and retry_after.isdigit()) else (10.0 * (attempt + 1))
@@ -373,6 +390,8 @@ def ffprobe_remote_video(url: str) -> dict[str, Any] | None:
     ]
     if header_arg:
         cmd.extend(["-headers", header_arg])
+    if NETWORK_PROXY:
+        cmd.extend(["-http_proxy", NETWORK_PROXY])
     cmd.extend([
         "-select_streams", "v:0",
         "-show_entries", "stream=width,height,codec_name,bit_rate,avg_frame_rate,r_frame_rate:format=bit_rate,size,duration",
@@ -455,6 +474,8 @@ def extract_gray_frame(url: str, seek_args: list[str]) -> bytes | None:
     ]
     if ref:
         cmd.extend(["-headers", f"Referer: {ref}\r\n"])
+    if NETWORK_PROXY:
+        cmd.extend(["-http_proxy", NETWORK_PROXY])
     cmd.extend(seek_args)
     cmd.extend([
         "-i", url,
@@ -496,6 +517,8 @@ def check_true_4k_sharpness(url: str, duration: float = 0.0) -> bool:
         cmd.extend(["-user_agent", USER_AGENT])
         if ref:
             cmd.extend(["-headers", f"Referer: {ref}\r\n"])
+        if NETWORK_PROXY:
+            cmd.extend(["-http_proxy", NETWORK_PROXY])
     cmd.extend([
         "-ss", f"{seek_sec:.2f}",
         "-i", url,
