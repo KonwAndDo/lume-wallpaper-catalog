@@ -86,6 +86,7 @@ MIN_IMAGE_BYTES = int(os.getenv("MIN_IMAGE_BYTES", "2000000"))   # 2 MB floor fo
 MIN_IMAGE_BPP = float(os.getenv("MIN_IMAGE_BPP", "1.5"))          # bits/pixel floor (rejects over-compressed fake 4K stills)
 MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", "30000000"))  # 30 MB ceiling
 TARGET_STATIC_IMAGES = int(os.getenv("TARGET_STATIC_IMAGES", "6000"))
+MIN_STATIC_REFRESH = int(os.getenv("MIN_STATIC_REFRESH", "600"))
 MAX_STATIC_IMAGES = int(os.getenv("MAX_STATIC_IMAGES", "12000"))
 MAX_DYNAMIC_VIDEOS = int(os.getenv("MAX_DYNAMIC_VIDEOS", "1200"))
 
@@ -2092,7 +2093,7 @@ def main() -> int:
         + len(konachan_items) + len(kw_items) + len(unsplash_items)
         + len(pexels_items) + len(wikimedia_items)
     )
-    remaining_needed = max(1200, TARGET_STATIC_IMAGES - current_count)
+    remaining_needed = max(MIN_STATIC_REFRESH, TARGET_STATIC_IMAGES - current_count)
     wallhaven_items = fetch_wallhaven_4k(target_count=remaining_needed, existing_ids=seen_ids)
 
     merged_images: list[dict[str, Any]] = []
