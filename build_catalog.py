@@ -82,7 +82,8 @@ MIN_WIDTH = 3840
 MIN_HEIGHT = 2160
 MIN_ASPECT_RATIO = 1.45   # Desktop landscape floor (excludes 4:3 / portrait)
 MAX_ASPECT_RATIO = 2.60   # Excludes ultra-wide strips (e.g. 10:1 panoramas)
-MIN_IMAGE_BYTES = int(os.getenv("MIN_IMAGE_BYTES", "650000"))    # 650 KB floor for crisp 4K stills
+MIN_IMAGE_BYTES = int(os.getenv("MIN_IMAGE_BYTES", "2000000"))   # 2 MB floor for true 4K stills (no quantity-first downgrade)
+MIN_IMAGE_BPP = float(os.getenv("MIN_IMAGE_BPP", "1.5"))          # bits/pixel floor (rejects over-compressed fake 4K stills)
 MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", "30000000"))  # 30 MB ceiling
 TARGET_STATIC_IMAGES = int(os.getenv("TARGET_STATIC_IMAGES", "6000"))
 MAX_STATIC_IMAGES = int(os.getenv("MAX_STATIC_IMAGES", "12000"))
@@ -99,6 +100,8 @@ MIN_HEVC_BITRATE_BPS = int(os.getenv("MIN_HEVC_BITRATE_BPS", "6000000"))
 MIN_H264_BITRATE_BPS = int(os.getenv("MIN_H264_BITRATE_BPS", "8000000"))
 MIN_VIDEO_FPS = float(os.getenv("MIN_VIDEO_FPS", "23.9"))
 MIN_VIDEO_DURATION_SEC = float(os.getenv("MIN_VIDEO_DURATION_SEC", "3.0"))
+VERIFY_VIDEO_WORKERS = max(1, int(os.getenv("VERIFY_VIDEO_WORKERS", "3")))
+REVERIFY_EXISTING_VIDEOS = os.getenv("REVERIFY_EXISTING_VIDEOS", "0") == "1"
 MAX_VIDEO_DURATION_SEC = float(os.getenv("MAX_VIDEO_DURATION_SEC", "120.0"))
 
 MOTIONBGS_PAGES = int(os.getenv("MOTIONBGS_PAGES", "30"))
@@ -181,7 +184,10 @@ def is_valid_native_4k_image(item: dict[str, Any]) -> bool:
     if ratio < MIN_ASPECT_RATIO or ratio > MAX_ASPECT_RATIO:
         return False
     size_bytes = int(item.get("sizeBytes") or 0)
-    if size_bytes > 0 and (size_bytes < MIN_IMAGE_BYTES or size_bytes > MAX_IMAGE_BYTES):
+    if size_bytes <= 0 or size_bytes > MAX_IMAGE_BYTES:
+        return False
+    required_bytes = max(MIN_IMAGE_BYTES, int(width * height * MIN_IMAGE_BPP / 8))
+    if size_bytes < required_bytes:
         return False
     return True
 
@@ -1600,6 +1606,32 @@ def fetch_wikimedia_featured_4k(max_items: int = 1200, existing_ids: set[str] | 
     return items
 
 
+def http_content_length(url: str, timeout: int = 20) -> int:
+    """HEAD content length for hosts that do not report file size in their APIs."""
+    headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+    ref = referer_for_url(url)
+    if ref:
+        headers["Referer"] = ref
+    if _SCRAPER is not None:
+        try:
+            kwargs = {"headers": headers, "timeout": timeout, "allow_redirects": True}
+            if NETWORK_PROXY:
+                kwargs["proxies"] = {"http": NETWORK_PROXY, "https": NETWORK_PROXY}
+            resp = _SCRAPER.head(url, **kwargs)
+            if resp.status_code == 200:
+                value = int(resp.headers.get("Content-Length") or 0)
+                if value > 0:
+                    return value
+        except Exception:
+            pass
+    try:
+        req = urllib.request.Request(url, headers=headers, method="HEAD")
+        with _URL_OPENER.open(req, timeout=timeout) as resp:
+            return int(resp.headers.get("Content-Length") or 0)
+    except Exception:
+        return 0
+
+
 def fetch_bing_uhd(existing_ids: set[str] | None = None) -> list[dict[str, Any]]:
     """Bing official UHD (3840x2160) daily photography across markets (16-day window)."""
     items: list[dict[str, Any]] = []
@@ -1621,14 +1653,15 @@ def fetch_bing_uhd(existing_ids: set[str] | None = None) -> list[dict[str, Any]]
                 if wid in seen:
                     continue
                 title = str(img.get("title") or img.get("copyright") or raw_id).strip()
+                uhd_url = f"https://www.bing.com{urlbase}_UHD.jpg"
                 item = {
                     "id": wid,
                     "displayName": title,
-                    "downloadUrl": f"https://www.bing.com{urlbase}_UHD.jpg",
+                    "downloadUrl": uhd_url,
                     "thumbnailUrl": f"https://www.bing.com{urlbase}_1920x1080.jpg",
                     "width": 3840,
                     "height": 2160,
-                    "sizeBytes": 0,
+                    "sizeBytes": http_content_length(uhd_url),
                 }
                 if not is_valid_native_4k_image(item):
                     continue
@@ -1716,6 +1749,50 @@ def load_existing_catalog(source: str, validator) -> list[dict[str, Any]]:
         return []
 
 
+def reverify_existing_videos(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Re-check carried-over videos for real 4K resolution and high bitrate.
+
+    Only definitive quality failures are dropped; transient network probe failures
+    keep the previously verified entry (counted in the log) to avoid wiping a
+    healthy catalog on a flaky CDN moment.
+    """
+    if not ENABLE_FFPROBE or not candidates:
+        return candidates
+    stats = {"passed": 0, "quality_fail": 0, "probe_fail_kept": 0}
+    dropped: list[str] = []
+
+    def check(item: dict[str, Any]):
+        meta = ffprobe_remote_video(item["downloadUrl"])
+        if not meta:
+            return ("probe_fail_kept", dict(item))
+        if not passes_video_quality(meta):
+            return ("quality_fail", item)
+        updated = dict(item)
+        updated["width"] = meta["width"]
+        updated["height"] = meta["height"]
+        if meta.get("sizeBytes", 0) > 0:
+            updated["sizeBytes"] = meta["sizeBytes"]
+        return ("passed", updated)
+
+    kept: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=VERIFY_VIDEO_WORKERS) as pool:
+        for reason, item in pool.map(check, candidates):
+            stats[reason] += 1
+            if reason == "quality_fail":
+                dropped.append(str(item.get("id") or ""))
+                continue
+            if item is not None:
+                kept.append(item)
+    print(
+        f"[info] Re-verified carried-over videos: kept={len(kept)}/{len(candidates)} "
+        f"(passed={stats['passed']}, quality_fail={stats['quality_fail']}, "
+        f"probe_fail_kept={stats['probe_fail_kept']})"
+    )
+    if dropped:
+        print(f"[info] Dropped below 4K/high-bitrate gate: {len(dropped)} e.g. {dropped[:8]}")
+    return kept
+
+
 def verify_videos(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not ENABLE_FFPROBE:
         return candidates
@@ -1739,7 +1816,7 @@ def verify_videos(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 item["sizeBytes"] = meta["sizeBytes"]
         return ("passed", item)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=VERIFY_VIDEO_WORKERS) as pool:
         for reason, res in pool.map(check, candidates):
             stats[reason] += 1
             if res is not None:
@@ -1919,6 +1996,9 @@ def main() -> int:
         os.getenv("EXISTING_VIDEOS_JSON", "").strip(),
         is_valid_video_entry,
     )
+    if REVERIFY_EXISTING_VIDEOS and existing_videos:
+        print(f"[info] Re-verifying {len(existing_videos)} carried-over videos (4K + high bitrate gate)")
+        existing_videos = reverify_existing_videos(existing_videos)
     existing_video_ids = {str(item["id"]).lower() for item in existing_videos}
 
     raw_video_candidates = (
