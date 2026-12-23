@@ -23,8 +23,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install cloudscraper for Cloudflare/redirect-resilient fetching
-        run: pip install --quiet cloudscraper
+      - name: Install cloudscraper + Playwright for JS-gated video sources
+        run: |
+          pip install --quiet cloudscraper playwright
+          python3 -m playwright install --with-deps chromium
       - name: Enable Cloudflare WARP proxy egress
         run: |
           set -euo pipefail
@@ -76,6 +78,8 @@ jobs:
           MIN_HEVC_BITRATE_BPS: "6000000"
           MIN_H264_BITRATE_BPS: "8000000"
           WALLPAPERWAIFU_PAGES: "8"
+          ENABLE_PLAYWRIGHT: "1"
+          PLAYWRIGHT_MAX_POSTS_PER_SOURCE: "15"
         run: python3 build_catalog.py dist
 
       - name: Publish to gh-pages branch

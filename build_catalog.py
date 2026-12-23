@@ -106,6 +106,9 @@ MYLIVE_PAGES = int(os.getenv("MYLIVE_PAGES", "15"))
 MOEWALLS_PAGES = int(os.getenv("MOEWALLS_PAGES", "10"))
 DESKTOPHUT_PAGES = int(os.getenv("DESKTOPHUT_PAGES", "10"))
 WALLPAPERWAIFU_PAGES = int(os.getenv("WALLPAPERWAIFU_PAGES", "8"))
+ENABLE_PLAYWRIGHT = os.getenv("ENABLE_PLAYWRIGHT", "1") != "0"
+PLAYWRIGHT_MAX_POSTS_PER_SOURCE = int(os.getenv("PLAYWRIGHT_MAX_POSTS_PER_SOURCE", "15"))
+PLAYWRIGHT_NAV_TIMEOUT_MS = int(os.getenv("PLAYWRIGHT_NAV_TIMEOUT_MS", "45000"))
 
 SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
@@ -551,6 +554,345 @@ def check_true_4k_sharpness(url: str, duration: float = 0.0) -> bool:
 # Dynamic 4K Seamless-Loop Video Sources (Wallpaper Engine Style)
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Playwright headless browser session for JS-gated video sources
+# ---------------------------------------------------------------------------
+# Some healthy sources cannot be scraped with plain HTTP anymore:
+#  - MyLiveWallpapers sits behind a Sucuri JS challenge (requires execution).
+#  - MoeWalls / WallpaperWaifu hide the final mp4 behind a JS download button
+#    (obfuscated data-url -> go.<site>/download.php?video=<token>).
+# A single shared Chromium context solves the JS challenge, clicks the real
+# button, and captures the resulting browser Download URL. Falls back cleanly
+# when Playwright is not installed or disabled.
+
+import atexit
+import re as _re_pw
+
+_PW_STATE: dict[str, Any] = {"pw": None, "browser": None, "context": None, "session": None}
+_PW_CHALLENGE_MARKERS = (
+    "sucuri_cloudproxy", "sucuri website firewall", "you are being redirected",
+    "502 hosting server connect timeout", "just a moment", "checking your browser",
+    "attention required", "enable javascript and cookies", "verifying you are human",
+    "cf-chl", "cf-browser-verification",
+)
+_PW_AD_BLOCK_RE = _re_pw.compile(
+    r"(googlesyndication|doubleclick|googletagmanager|google-analytics|fundingchoicesmessages|"
+    r"adservice|onclickprediction\.com|pradtracking|popads|adsterra|propellerads)", _re_pw.I
+)
+
+
+def playwright_available() -> bool:
+    if not ENABLE_PLAYWRIGHT:
+        return False
+    try:
+        import playwright.sync_api  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+class _PlaywrightSession:
+    """One shared headless Chromium context for all JS-gated video sources."""
+
+    def __init__(self) -> None:
+        from playwright.sync_api import sync_playwright
+        self._pw = sync_playwright().start()
+        launch_args = [
+            "--disable-blink-features=AutomationControlled",
+            "--disable-dev-shm-usage",
+            "--no-sandbox",
+            "--disable-gpu",
+        ]
+        launch_kwargs: dict[str, Any] = {"headless": True, "args": launch_args}
+        exe = os.getenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE", "").strip()
+        if exe and os.path.isfile(exe):
+            launch_kwargs["executable_path"] = exe
+        self.browser = self._pw.chromium.launch(**launch_kwargs)
+        self.context = self.browser.new_context(
+            user_agent=USER_AGENT,
+            viewport={"width": 1366, "height": 900},
+            accept_downloads=True,
+            locale="en-US",
+            ignore_https_errors=True,
+        )
+        self.context.route(_PW_AD_BLOCK_RE, lambda route: route.abort())
+        self.downloads: list[str] = []
+        self.media_requests: list[str] = []
+        self.popups: list[Any] = []
+        self.page = self.context.new_page()
+        self._hook_page(self.page)
+        self.context.on("page", self._on_page)
+
+    def _on_download(self, download) -> None:
+        try:
+            self.downloads.append(str(download.url))
+        except Exception:
+            pass
+        try:
+            download.cancel()
+        except Exception:
+            pass
+
+    def _hook_page(self, page) -> None:
+        page.on("download", self._on_download)
+        page.on("request", self._on_request)
+
+    def _on_request(self, request) -> None:
+        url = str(getattr(request, "url", ""))
+        low = url.lower()
+        if ("download.php" in low or ".mp4" in low) and "preview" not in low:
+            self.media_requests.append(url)
+
+    def _on_page(self, page) -> None:
+        if page is self.page:
+            return
+        self.popups.append(page)
+        self._hook_page(page)
+
+    def _close_popups(self) -> None:
+        for popup in self.popups:
+            try:
+                if not popup.is_closed():
+                    popup.close()
+            except Exception:
+                pass
+        self.popups.clear()
+
+    def _wait_settled(self, timeout_s: float = 18.0) -> str:
+        deadline = time.time() + timeout_s
+        content = ""
+        while time.time() < deadline:
+            try:
+                self.page.wait_for_timeout(700)
+                content = self.page.content()
+            except Exception:
+                break
+            low = content.lower()
+            if len(content) > 30000:
+                break
+            if len(content) > 1200 and not any(marker in low for marker in _PW_CHALLENGE_MARKERS):
+                break
+        return content
+
+    def fetch_html(self, url: str) -> str:
+        self.downloads.clear()
+        self.media_requests.clear()
+        self._close_popups()
+        try:
+            self.page.goto(url, wait_until="domcontentloaded", timeout=PLAYWRIGHT_NAV_TIMEOUT_MS)
+        except Exception:
+            pass
+        return self._wait_settled()
+
+    def resolve_download(self, post_url: str, selectors: tuple[str, ...], fallback_prefix: str) -> dict[str, str]:
+        self.downloads.clear()
+        self.media_requests.clear()
+        self._close_popups()
+        try:
+            self.page.goto(post_url, wait_until="domcontentloaded", timeout=PLAYWRIGHT_NAV_TIMEOUT_MS)
+        except Exception:
+            pass
+        html = self._wait_settled()
+        title = ""
+        thumb = ""
+        try:
+            title = self.page.title() or ""
+        except Exception:
+            pass
+        t_match = _re_pw.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', html, _re_pw.I)
+        if t_match:
+            title = t_match.group(1)
+        i_match = _re_pw.search(r'<meta\s+property="og:image"\s+content="([^"]+)"', html, _re_pw.I)
+        if i_match:
+            thumb = i_match.group(1)
+        button = None
+        for selector in selectors:
+            try:
+                button = self.page.query_selector(selector)
+            except Exception:
+                button = None
+            if button is not None:
+                break
+        if button is not None:
+            try:
+                button.scroll_into_view_if_needed(timeout=3000)
+            except Exception:
+                pass
+            try:
+                button.click(timeout=5000)
+            except Exception:
+                try:
+                    button.evaluate("el => el.click()")
+                except Exception:
+                    pass
+            deadline = time.time() + 9.0
+            while time.time() < deadline:
+                if self.downloads or self.media_requests:
+                    break
+                try:
+                    self.page.wait_for_timeout(400)
+                except Exception:
+                    break
+            # Give a popup tab a brief moment to trigger its own download.
+            if not self.downloads:
+                time.sleep(1.0)
+        video_url = ""
+        for candidate in self.downloads + self.media_requests:
+            low = candidate.lower()
+            if "preview" in low:
+                continue
+            if "download.php" in low or low.split("?", 1)[0].endswith((".mp4", ".webm")):
+                video_url = candidate
+                break
+        if not video_url and self.downloads:
+            video_url = self.downloads[0]
+        if not video_url and button is not None and fallback_prefix:
+            try:
+                data_url = button.get_attribute("data-url") or ""
+                if data_url:
+                    video_url = fallback_prefix + data_url
+            except Exception:
+                pass
+        self._close_popups()
+        return {"url": video_url, "title": title, "thumb": thumb}
+
+    def close(self) -> None:
+        try:
+            self._close_popups()
+        except Exception:
+            pass
+        for closer in (self.context, self.browser, self._pw):
+            try:
+                if closer is getattr(self, "context", None):
+                    closer.close()
+                elif closer is getattr(self, "browser", None):
+                    closer.close()
+                elif closer is not None:
+                    closer.stop()
+            except Exception:
+                pass
+
+
+def playwright_session():
+    if not playwright_available():
+        return None
+    if _PW_STATE["session"] is None:
+        try:
+            _PW_STATE["session"] = _PlaywrightSession()
+        except Exception as exc:
+            print(f"[warn] Playwright session start failed: {exc}", file=sys.stderr)
+            _PW_STATE["session"] = None
+            _PW_STATE["disabled"] = True
+    return _PW_STATE["session"]
+
+
+def close_playwright() -> None:
+    session = _PW_STATE.get("session")
+    _PW_STATE["session"] = None
+    if session is not None:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+atexit.register(close_playwright)
+
+
+def smart_listing_html(url: str, session: "_PlaywrightSession | None" = None) -> str:
+    """HTTP first (fast); browser fallback when the listing is JS-challenged."""
+    try:
+        html = http_get_text(url, timeout=18, max_retries=2)
+        low = html.lower()
+        if len(html) > 2000 and not any(marker in low for marker in _PW_CHALLENGE_MARKERS):
+            return html
+    except Exception:
+        pass
+    if session is not None:
+        return session.fetch_html(url)
+    return ""
+
+
+def _collect_pw_video_source(
+    label: str,
+    session: "_PlaywrightSession",
+    feeds: list[tuple[str, str, int]],
+    post_re: _re_pw.Pattern[str],
+    selectors: tuple[str, ...],
+    fallback_prefix: str,
+    id_prefix: str,
+    site_title_re: str,
+    existing_ids: set[str] | None = None,
+    max_posts: int | None = None,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    known = {str(i).lower() for i in (existing_ids or ())}
+    budget = PLAYWRIGHT_MAX_POSTS_PER_SOURCE if max_posts is None else max_posts
+    post_urls: list[str] = []
+    seen_posts: set[str] = set()
+    for tpl, first_url, max_p in feeds:
+        for page in range(1, max_p + 1):
+            url = tpl.format(page=page) if page > 1 else first_url
+            html = smart_listing_html(url, session)
+            if not html:
+                print(f"[warn] {label} listing {url} unavailable", file=sys.stderr)
+                break
+            matches = post_re.findall(html)
+            if not matches:
+                if any(marker in html.lower() for marker in _PW_CHALLENGE_MARKERS):
+                    print(f"[warn] {label} listing {url} still JS-challenged (site unavailable to runner)", file=sys.stderr)
+                    return items
+                break
+            added = 0
+            for post_url in matches:
+                path = urllib.parse.urlparse(post_url).path.strip("/")
+                parts = [p for p in path.split("/") if p]
+                if len(parts) < 2 or parts[-1].isdigit():
+                    continue
+                if any(p in ("category", "tag", "resolution", "page", "author", "search", "feed", "wp-json", "wp-content") for p in parts[:-1]):
+                    continue
+                if post_url not in seen_posts:
+                    seen_posts.add(post_url)
+                    post_urls.append(post_url)
+                    added += 1
+            if added == 0:
+                break
+            time.sleep(0.2)
+    attempted = 0
+    for post_url in post_urls:
+        slug = post_url.rstrip("/").rsplit("/", 1)[-1]
+        wid = safe_id(id_prefix, slug)
+        if wid.lower() in known:
+            continue
+        if attempted >= budget:
+            break
+        attempted += 1
+        resolved = session.resolve_download(post_url, selectors, fallback_prefix)
+        video_url = resolved.get("url", "")
+        if not video_url:
+            continue
+        if wid.lower() in known:
+            continue
+        known.add(wid.lower())
+        title = resolved.get("title", "") or slug.replace("-", " ").title()
+        title = _re_pw.sub(site_title_re, "", title, flags=_re_pw.I).strip()
+        title = _re_pw.sub(r"\s+Live Wallpaper$", "", title, flags=_re_pw.I).strip()
+        thumb = resolved.get("thumb", "")
+        items.append({
+            "id": wid,
+            "displayName": title[:180] or wid,
+            "downloadUrl": video_url,
+            "thumbnailUrl": thumb,
+            "heroThumbnailUrl": thumb,
+            "width": 3840,
+            "height": 2160,
+            "sizeBytes": 0,
+        })
+        time.sleep(0.15)
+    print(f"[info] {label} 4K candidates: {len(items)} (playwright attempted={attempted})")
+    return items
+
+
 def fetch_apple_aerials_4k() -> list[dict[str, Any]]:
     """Optional Apple tvOS/macOS 4K HEVC aerials (disabled by default)."""
     if not INCLUDE_APPLE_AERIALS:
@@ -649,19 +991,16 @@ def fetch_motionbgs_4k(pages: int = MOTIONBGS_PAGES) -> list[dict[str, Any]]:
     return items
 
 
-def fetch_mylivewallpapers_4k(pages: int = MYLIVE_PAGES) -> list[dict[str, Any]]:
-    """MyLiveWallpapers 4K seamless-loop live wallpapers (anime/cyberpunk/fantasy/3D)."""
-    items: list[dict[str, Any]] = []
-    seen: set[str] = set()
+def fetch_mylivewallpapers_4k(pages: int = MYLIVE_PAGES,
+    existing_ids: set[str] | None = None) -> list[dict[str, Any]]:
+    """MyLiveWallpapers 4K live wallpapers (Sucuri JS challenge -> Playwright)."""
+    session = playwright_session()
+    if session is None:
+        print("[warn] MyLiveWallpapers skipped: Playwright unavailable", file=sys.stderr)
+        return []
     post_re = re.compile(r'href="(https://(?:www\.)?mylivewallpapers\.com/[a-z0-9-]+/[a-z0-9-]+(?:-live-wallpaper)?/)"', re.I)
-    mp4_re = re.compile(r'(https://[a-z0-9.-]*mylivewallpapers\.com/[^"\'\s<>]+\.mp4)', re.I)
-    img_re = re.compile(r'<meta\s+property="og:image"\s+content="([^"]+)"', re.I)
-    title_re = re.compile(r'<meta\s+property="og:title"\s+content="([^"]+)"', re.I)
-
-    post_urls: list[str] = []
-    seen_posts: set[str] = set()
     cat_pages = max(2, pages // 4)
-    mlw_feeds = [
+    feeds = [
         ("https://mylivewallpapers.com/anime/page/{page}/", "https://mylivewallpapers.com/anime/", cat_pages),
         ("https://mylivewallpapers.com/sci-fi/page/{page}/", "https://mylivewallpapers.com/sci-fi/", cat_pages),
         ("https://mylivewallpapers.com/fantasy/page/{page}/", "https://mylivewallpapers.com/fantasy/", cat_pages),
@@ -670,72 +1009,24 @@ def fetch_mylivewallpapers_4k(pages: int = MYLIVE_PAGES) -> list[dict[str, Any]]
         ("https://mylivewallpapers.com/cars/page/{page}/", "https://mylivewallpapers.com/cars/", max(1, cat_pages // 2)),
         ("https://mylivewallpapers.com/tag/4k/page/{page}/", "https://mylivewallpapers.com/tag/4k/", max(2, pages // 3)),
     ]
-    for tpl, first_url, max_p in mlw_feeds:
-        for page in range(1, max_p + 1):
-            url = tpl.format(page=page) if page > 1 else first_url
-            try:
-                html = http_get_text(url, timeout=18, max_retries=2)
-            except Exception as exc:
-                print(f"[warn] MyLiveWallpapers {url} failed: {exc}", file=sys.stderr)
-                break
-            matches = post_re.findall(html)
-            if not matches:
-                break
-            for post_url in matches:
-                if post_url not in seen_posts:
-                    seen_posts.add(post_url)
-                    post_urls.append(post_url)
-            time.sleep(0.25)
-
-    for post_url in post_urls[:180]:
-        try:
-            html = http_get_text(post_url, timeout=18, max_retries=2)
-        except Exception:
-            continue
-        mp4s = mp4_re.findall(html)
-        if not mp4s:
-            continue
-        # Prefer explicit 4K/3840 mp4 link when multiple resolutions exist
-        video_url = next((u for u in mp4s if "4k" in u.lower() or "3840" in u.lower()), mp4s[0])
-        slug = post_url.rstrip("/").rsplit("/", 1)[-1]
-        wid = safe_id("mlw", slug)
-        if wid in seen:
-            continue
-        seen.add(wid)
-        t_match = title_re.search(html)
-        title = (t_match.group(1) if t_match else slug.replace("-", " ").title())
-        title = re.sub(r"\s*[-|–]\s*MyLiveWallpapers.*$", "", title, flags=re.I)
-        title = re.sub(r"\s+Live Wallpaper$", "", title, flags=re.I).strip()
-        i_match = img_re.search(html)
-        thumb = i_match.group(1) if i_match else ""
-        items.append({
-            "id": wid,
-            "displayName": title[:180] or wid,
-            "downloadUrl": video_url,
-            "thumbnailUrl": thumb,
-            "heroThumbnailUrl": thumb,
-            "width": 3840,
-            "height": 2160,
-            "sizeBytes": 0,
-        })
-        time.sleep(0.2)
-    print(f"[info] MyLiveWallpapers 4K candidates: {len(items)}")
-    return items
+    return _collect_pw_video_source(
+        "MyLiveWallpapers", session, feeds, post_re,
+        ("#mlw-download", "#wf-download", "a[id$='-download']", "a[class*='download']", "a:has-text('Download Wallpaper')"),
+        "https://go.mylivewallpapers.com/download.php?video=",
+        "mlw", r"\s*[-|–]\s*MyLiveWallpapers.*$", existing_ids,
+    )
 
 
-def fetch_moewalls_4k(pages: int = MOEWALLS_PAGES) -> list[dict[str, Any]]:
-    """MoeWalls native 3840x2160 live wallpapers (gracefully skips if Cloudflare blocks)."""
-    items: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    post_re = re.compile(r'href="(https://(?:www\.)?moewalls\.com/[a-z0-9-]+/[a-z0-9-]+(?:-live-wallpaper)?/)"', re.I)
-    video_re = re.compile(r'(https://(?:go\.)?moewalls\.com/[^"\'\s<>]+\.mp4)', re.I)
-    img_re = re.compile(r'<meta\s+property="og:image"\s+content="([^"]+)"', re.I)
-    title_re = re.compile(r'<meta\s+property="og:title"\s+content="([^"]+)"', re.I)
-
-    post_urls: list[str] = []
-    seen_posts: set[str] = set()
+def fetch_moewalls_4k(pages: int = MOEWALLS_PAGES,
+    existing_ids: set[str] | None = None) -> list[dict[str, Any]]:
+    """MoeWalls native 4K live wallpapers (JS download button -> Playwright)."""
+    session = playwright_session()
+    if session is None:
+        print("[warn] MoeWalls skipped: Playwright unavailable", file=sys.stderr)
+        return []
+    post_re = re.compile(r'href="(https://(?:www\.)?moewalls\.com/[a-z0-9-]+/[a-z0-9-]+-live-wallpaper/)"', re.I)
     cat_pages = max(2, pages // 3)
-    moe_feeds = [
+    feeds = [
         ("https://moewalls.com/category/anime/page/{page}/", "https://moewalls.com/category/anime/", cat_pages),
         ("https://moewalls.com/category/fantasy/page/{page}/", "https://moewalls.com/category/fantasy/", cat_pages),
         ("https://moewalls.com/category/sci-fi/page/{page}/", "https://moewalls.com/category/sci-fi/", cat_pages),
@@ -743,56 +1034,12 @@ def fetch_moewalls_4k(pages: int = MOEWALLS_PAGES) -> list[dict[str, Any]]:
         ("https://moewalls.com/category/pixel-art/page/{page}/", "https://moewalls.com/category/pixel-art/", max(1, cat_pages // 2)),
         ("https://moewalls.com/resolution/3840x2160/page/{page}/", "https://moewalls.com/resolution/3840x2160/", cat_pages),
     ]
-    for tpl, first_url, max_p in moe_feeds:
-        for page in range(1, max_p + 1):
-            url = tpl.format(page=page) if page > 1 else first_url
-            try:
-                html = http_get_text(url, timeout=18, max_retries=2)
-            except Exception as exc:
-                print(f"[warn] MoeWalls {url} skipped: {exc}", file=sys.stderr)
-                break
-            matches = post_re.findall(html)
-            if not matches:
-                break
-            for post_url in matches:
-                if post_url not in seen_posts:
-                    seen_posts.add(post_url)
-                    post_urls.append(post_url)
-            time.sleep(0.3)
-
-    for post_url in post_urls[:120]:
-        try:
-            html = http_get_text(post_url, timeout=18, max_retries=2)
-        except Exception:
-            continue
-        mp4s = video_re.findall(html)
-        if not mp4s:
-            continue
-        video_url = next((u for u in mp4s if "3840" in u.lower() or "4k" in u.lower()), mp4s[0])
-        slug = post_url.rstrip("/").rsplit("/", 1)[-1]
-        wid = safe_id("moewalls", slug)
-        if wid in seen:
-            continue
-        seen.add(wid)
-        t_match = title_re.search(html)
-        title = (t_match.group(1) if t_match else slug.replace("-", " ").title())
-        title = re.sub(r"\s*[-|–]\s*MoeWalls.*$", "", title, flags=re.I)
-        title = re.sub(r"\s+Live Wallpaper$", "", title, flags=re.I).strip()
-        i_match = img_re.search(html)
-        thumb = i_match.group(1) if i_match else ""
-        items.append({
-            "id": wid,
-            "displayName": title[:180] or wid,
-            "downloadUrl": video_url,
-            "thumbnailUrl": thumb,
-            "heroThumbnailUrl": thumb,
-            "width": 3840,
-            "height": 2160,
-            "sizeBytes": 0,
-        })
-        time.sleep(0.25)
-    print(f"[info] MoeWalls 4K candidates: {len(items)}")
-    return items
+    return _collect_pw_video_source(
+        "MoeWalls", session, feeds, post_re,
+        ("#moe-download", "a[id$='-download']", "a[class*='download']", "a:has-text('Download Wallpaper')"),
+        "https://go.moewalls.com/download.php?video=",
+        "moewalls", r"\s*[-|–]\s*MoeWalls.*$", existing_ids,
+    )
 
 
 def fetch_desktophut_4k(pages: int = DESKTOPHUT_PAGES) -> list[dict[str, Any]]:
@@ -863,17 +1110,14 @@ def fetch_desktophut_4k(pages: int = DESKTOPHUT_PAGES) -> list[dict[str, Any]]:
     return items
 
 
-def fetch_wallpaperwaifu_4k(pages: int = WALLPAPERWAIFU_PAGES) -> list[dict[str, Any]]:
-    """WallpaperWaifu WE-style live wallpapers (anime/cyberpunk/fantasy/sci-fi/games)."""
-    items: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    post_re = re.compile(r'href="(https://wallpaperwaifu\.com/[a-z0-9-]+/[a-z0-9-]+-live-wallpaper/)"', re.I)
-    mp4_re = re.compile(r'(https://[a-z0-9.-]*wallpaperwaifu\.com/[^"\'\s<>]+\.mp4)', re.I)
-    img_re = re.compile(r'<meta\s+property="og:image"\s+content="([^"]+)"', re.I)
-    title_re = re.compile(r'<meta\s+property="og:title"\s+content="([^"]+)"', re.I)
-
-    post_urls: list[str] = []
-    seen_posts: set[str] = set()
+def fetch_wallpaperwaifu_4k(pages: int = WALLPAPERWAIFU_PAGES,
+    existing_ids: set[str] | None = None) -> list[dict[str, Any]]:
+    """WallpaperWaifu 4K live wallpapers (JS download button -> Playwright)."""
+    session = playwright_session()
+    if session is None:
+        print("[warn] WallpaperWaifu skipped: Playwright unavailable", file=sys.stderr)
+        return []
+    post_re = re.compile(r'href="(https://wallpaperwaifu\.com/[a-z0-9-]+/[a-z0-9-]+-live-wallpaper(?:-\d+)?/)"', re.I)
     cat_pages = max(2, pages // 3)
     feeds = [
         ("https://wallpaperwaifu.com/anime/page/{page}/", "https://wallpaperwaifu.com/anime/", cat_pages),
@@ -883,56 +1127,12 @@ def fetch_wallpaperwaifu_4k(pages: int = WALLPAPERWAIFU_PAGES) -> list[dict[str,
         ("https://wallpaperwaifu.com/video-games/page/{page}/", "https://wallpaperwaifu.com/video-games/", cat_pages),
         ("https://wallpaperwaifu.com/pixel-art/page/{page}/", "https://wallpaperwaifu.com/pixel-art/", max(1, cat_pages // 2)),
     ]
-    for tpl, first_url, max_p in feeds:
-        for page in range(1, max_p + 1):
-            url = tpl.format(page=page) if page > 1 else first_url
-            try:
-                html = http_get_text(url, timeout=18, max_retries=2)
-            except Exception as exc:
-                print(f"[warn] WallpaperWaifu {url} skipped: {exc}", file=sys.stderr)
-                break
-            matches = post_re.findall(html)
-            if not matches:
-                break
-            for post_url in matches:
-                if post_url not in seen_posts:
-                    seen_posts.add(post_url)
-                    post_urls.append(post_url)
-            time.sleep(0.25)
-
-    for post_url in post_urls[:120]:
-        try:
-            html = http_get_text(post_url, timeout=18, max_retries=2)
-        except Exception:
-            continue
-        mp4s = mp4_re.findall(html)
-        if not mp4s:
-            continue
-        video_url = next((u for u in mp4s if "4k" in u.lower() or "3840" in u.lower()), mp4s[0])
-        slug = post_url.rstrip("/").rsplit("/", 1)[-1]
-        wid = safe_id("waifu", slug)
-        if wid in seen:
-            continue
-        seen.add(wid)
-        t_match = title_re.search(html)
-        title = (t_match.group(1) if t_match else slug.replace("-", " ").title())
-        title = re.sub(r"\s*[-|–]\s*WallpaperWaifu.*$", "", title, flags=re.I)
-        title = re.sub(r"\s+Live Wallpaper$", "", title, flags=re.I).strip()
-        i_match = img_re.search(html)
-        thumb = i_match.group(1) if i_match else ""
-        items.append({
-            "id": wid,
-            "displayName": title[:180] or wid,
-            "downloadUrl": video_url,
-            "thumbnailUrl": thumb,
-            "heroThumbnailUrl": thumb,
-            "width": 3840,
-            "height": 2160,
-            "sizeBytes": 0,
-        })
-        time.sleep(0.2)
-    print(f"[info] WallpaperWaifu 4K candidates: {len(items)}")
-    return items
+    return _collect_pw_video_source(
+        "WallpaperWaifu", session, feeds, post_re,
+        ("#wf-download", "a[id$='-download']", "a[class*='download']", "a:has-text('Download Wallpaper')"),
+        "https://go.wallpaperwaifu.com/download.php?video=",
+        "waifu", r"\s*[-|–]\s*WallpaperWaifu.*$", existing_ids,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1630,8 +1830,10 @@ def client_media_extension(url: str) -> str:
     u = url.split("?", 1)[0].split("#", 1)[0]
     for prefix in (
         "https://motionbgs.com/dl/", "https://moewalls.com/", "https://go.moewalls.com/",
-        "https://pixabay.com/videos/", "https://cdn.pixabay.com/video/",
-        "https://mylivewallpapers.com/", "https://wallpaperwaifu.com/",
+        "https://www.moewalls.com/", "https://pixabay.com/videos/", "https://cdn.pixabay.com/video/",
+        "https://mylivewallpapers.com/", "https://go.mylivewallpapers.com/",
+        "https://www.mylivewallpapers.com/", "https://wallpaperwaifu.com/",
+        "https://go.wallpaperwaifu.com/", "https://www.wallpaperwaifu.com/",
     ):
         if u.startswith(prefix):
             return ".mp4"
@@ -1721,10 +1923,10 @@ def main() -> int:
 
     raw_video_candidates = (
         fetch_motionbgs_4k()
-        + fetch_mylivewallpapers_4k()
-        + fetch_moewalls_4k()
+        + fetch_mylivewallpapers_4k(existing_ids=existing_video_ids)
+        + fetch_moewalls_4k(existing_ids=existing_video_ids)
         + fetch_desktophut_4k()
-        + fetch_wallpaperwaifu_4k()
+        + fetch_wallpaperwaifu_4k(existing_ids=existing_video_ids)
         + fetch_apple_aerials_4k()
     )
     fresh_candidates: list[dict[str, Any]] = []
@@ -1814,6 +2016,7 @@ def main() -> int:
         json.dumps({"wallpapers": merged_images}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    close_playwright()
     print(f"[done] Wrote {len(merged_videos)} videos and {len(merged_images)} native-4K images to {out_dir}")
     if len(merged_images) < 3000:
         print(
