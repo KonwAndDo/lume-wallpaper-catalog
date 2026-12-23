@@ -1,0 +1,60 @@
+name: Update True-4K Wallpaper Catalog
+
+on:
+  schedule:
+    - cron: "0 3 * * *"  # Daily at 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ffmpeg & ffprobe for true-4K bitrate and seamless-loop verification
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download existing catalogs for incremental merge
+        continue-on-error: true
+        run: |
+          curl -fsSL "https://cdn.jsdelivr.net/gh/${{ github.repository }}@gh-pages/images.json" -o prev_images.json || true
+          curl -fsSL "https://cdn.jsdelivr.net/gh/${{ github.repository }}@gh-pages/videos.json" -o prev_videos.json || true
+
+      - name: Build videos.json and images.json
+        env:
+          WALLHAVEN_API_KEY: ${{ secrets.WALLHAVEN_API_KEY }}
+          UNSPLASH_ACCESS_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          TARGET_STATIC_IMAGES: "6000"
+          MAX_STATIC_IMAGES: "12000"
+          MAX_DYNAMIC_VIDEOS: "1200"
+          EXISTING_IMAGES_JSON: "prev_images.json"
+          EXISTING_VIDEOS_JSON: "prev_videos.json"
+          INCLUDE_APPLE_AERIALS: "0"
+          ENABLE_FFPROBE: "1"
+          STRICT_VIDEO_VERIFY: "1"
+          ENABLE_LOOP_CHECK: "1"
+          MAX_LOOP_FRAME_DIFF: "0.18"
+          ENABLE_SHARPNESS_CHECK: "1"
+          MAX_FAKE_4K_PSNR_DB: "41.5"
+          MIN_HEVC_BITRATE_BPS: "10000000"
+          MIN_H264_BITRATE_BPS: "14000000"
+          WALLPAPERWAIFU_PAGES: "8"
+        run: python3 build_catalog.py dist
+
+      - name: Publish to gh-pages branch
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./dist
+          publish_branch: gh-pages
+          force_orphan: true

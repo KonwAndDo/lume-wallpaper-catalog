@@ -82,8 +82,10 @@ ENABLE_FFPROBE = os.getenv("ENABLE_FFPROBE", "1") != "0" and shutil.which("ffpro
 STRICT_VIDEO_VERIFY = os.getenv("STRICT_VIDEO_VERIFY", "1") != "0"
 ENABLE_LOOP_CHECK = os.getenv("ENABLE_LOOP_CHECK", "1") != "0" and shutil.which("ffmpeg") is not None
 MAX_LOOP_FRAME_DIFF = float(os.getenv("MAX_LOOP_FRAME_DIFF", "0.18"))
+ENABLE_SHARPNESS_CHECK = os.getenv("ENABLE_SHARPNESS_CHECK", "1") != "0" and shutil.which("ffmpeg") is not None
+MAX_FAKE_4K_PSNR_DB = float(os.getenv("MAX_FAKE_4K_PSNR_DB", "41.5"))
 MIN_HEVC_BITRATE_BPS = int(os.getenv("MIN_HEVC_BITRATE_BPS", "10000000"))
-MIN_H264_BITRATE_BPS = int(os.getenv("MIN_H264_BITRATE_BPS", "18000000"))
+MIN_H264_BITRATE_BPS = int(os.getenv("MIN_H264_BITRATE_BPS", "14000000"))
 MIN_VIDEO_FPS = float(os.getenv("MIN_VIDEO_FPS", "23.9"))
 MIN_VIDEO_DURATION_SEC = float(os.getenv("MIN_VIDEO_DURATION_SEC", "3.0"))
 MAX_VIDEO_DURATION_SEC = float(os.getenv("MAX_VIDEO_DURATION_SEC", "120.0"))
@@ -92,6 +94,7 @@ MOTIONBGS_PAGES = int(os.getenv("MOTIONBGS_PAGES", "30"))
 MYLIVE_PAGES = int(os.getenv("MYLIVE_PAGES", "15"))
 MOEWALLS_PAGES = int(os.getenv("MOEWALLS_PAGES", "10"))
 DESKTOPHUT_PAGES = int(os.getenv("DESKTOPHUT_PAGES", "10"))
+WALLPAPERWAIFU_PAGES = int(os.getenv("WALLPAPERWAIFU_PAGES", "8"))
 
 SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
@@ -160,6 +163,67 @@ def is_valid_native_4k_image(item: dict[str, Any]) -> bool:
     return True
 
 
+WE_STYLE_WHITELIST = (
+    "anime", "manga", "cyberpunk", "neon", "sci-fi", "scifi", "futuristic",
+    "fantasy", "magic", "dragon", "knight", "samurai", "katana", "ninja",
+    "waifu", "girl", "boy", "character", "portrait", "cosplay", "vtuber",
+    "genshin", "honkai", "star rail", "valorant", "league of legends", "elden ring",
+    "dark souls", "hollow knight", "pokemon", "naruto", "one piece", "demon slayer",
+    "evangelion", "jujutsu", "chainsaw", "hatsune", "miku", "ghibli", "shinkai", "wlop",
+    "pixel", "retro", "synthwave", "vaporwave", "retrowave", "lofi", "lo-fi",
+    "abstract", "fractal", "geometric", "fluid", "liquid", "3d", "cgi", "render",
+    "unreal", "shader", "amoled", "skull", "demon", "angel", "witch", "vampire",
+    "mecha", "robot", "gundam", "spaceship", "astronaut", "black hole", "nebula",
+    "supercar", "jdm", "porsche", "lamborghini", "ferrari", "bmw", "nissan", "gtr",
+    "motorcycle", "drift", "gaming", "esports", "illustration", "digital art", "painting",
+    "二次元", "动漫", "赛博", "朋克", "科幻", "奇幻", "机甲", "游戏", "抽象", "流体",
+    "霓虹", "跑车", "超跑", "插画", "国漫", "古风", "仙侠", "原神", "星铁", "崩坏", "初音", "像素",
+)
+
+NATURE_VIDEO_BLACKLIST = (
+    "aerial", "drone", "timelapse", "time-lapse", "time lapse", "stock footage",
+    "real life", "wildlife", "safari", "national park", "scenic", "scenery",
+    "landscape", "nature", "natural", "forest", "woods", "jungle", "rainforest",
+    "mountain", "mountains", "alps", "himalaya", "glacier", "volcano", "canyon",
+    "valley", "meadow", "prairie", "grassland", "wheat field", "flower", "flowers",
+    "garden", "ocean", "sea", "waves", "beach", "coast", "coastline", "shore",
+    "island", "tropical", "reef", "coral", "underwater", "jellyfish", "dolphin",
+    "whale", "aquarium", "waterfall", "river", "stream", "creek", "lake", "pond",
+    "fjord", "desert", "dunes", "sahara", "sunset", "sunrise", "clouds", "skyline",
+    "bird", "birds", "eagle", "deer", "lion", "tiger", "bear", "wolf", "horse",
+    "butterfly", "autumn leaves", "fall foliage", "snowfall", "winter forest",
+    "bamboo", "palm tree", "northern lights", "aurora borealis", "milky way", "starry sky",
+    "风景", "自然", "航拍", "森林", "山脉", "雪山", "海洋", "大海", "海浪", "海滩",
+    "瀑布", "河流", "湖泊", "沙漠", "草原", "花海", "日出", "日落", "极光", "实拍",
+    "延时摄影", "野生动物", "海底",
+)
+
+
+def _contains_token(haystack_lower: str, token: str) -> bool:
+    if any(ord(ch) >= 128 for ch in token):
+        return token in haystack_lower
+    return re.search(r"(?<![a-z0-9])" + re.escape(token) + r"(?![a-z0-9])", haystack_lower) is not None
+
+
+def is_blocked_nature_video(item: dict[str, Any]) -> bool:
+    """Reject real-life nature/scenery/aerial dynamic wallpapers while preserving WE-style art."""
+    url = str(item.get("downloadUrl") or "").lower()
+    thumb = str(item.get("thumbnailUrl") or "").lower()
+    wid = str(item.get("id") or "").lower()
+    title = str(item.get("displayName") or item.get("title") or "").lower()
+
+    blocked_hosts = ("sylvan.apple.com", "videos.pexels.com", "cdn.pixabay.com", "pixabay.com/videos/", "pixabay.com/video/")
+    if any(h in url or h in thumb for h in blocked_hosts):
+        return True
+    if wid.startswith(("aerial-", "apple-aerial", "pexels-", "pixabay-")):
+        return True
+
+    combined = f"{title} {wid} {url}"
+    if any(_contains_token(combined, tag) for tag in WE_STYLE_WHITELIST):
+        return False
+    return any(_contains_token(combined, bad) for bad in NATURE_VIDEO_BLACKLIST)
+
+
 def is_valid_video_entry(item: dict[str, Any]) -> bool:
     url = str(item.get("downloadUrl") or "")
     if not url.startswith("https://"):
@@ -168,6 +232,8 @@ def is_valid_video_entry(item: dict[str, Any]) -> bool:
     if not host_matches_suffix(host, ALLOWED_VIDEO_HOST_SUFFIXES):
         return False
     if not INCLUDE_APPLE_AERIALS and (host == "sylvan.apple.com" or str(item.get("id") or "").startswith("apple-aerial")):
+        return False
+    if is_blocked_nature_video(item):
         return False
     width = int(item.get("width") or 0)
     height = int(item.get("height") or 0)
@@ -369,6 +435,46 @@ def check_seamless_loop(url: str) -> bool:
     return diff <= MAX_LOOP_FRAME_DIFF
 
 
+def check_true_4k_sharpness(url: str, duration: float = 0.0) -> bool:
+    """Detect upscaled 1080p->4K fake-4K videos via 1080p round-trip bicubic PSNR."""
+    if not ENABLE_SHARPNESS_CHECK:
+        return True
+    seek_sec = min(max(1.5, duration * 0.35), 8.0) if duration > 2.5 else 0.5
+    ref = referer_for_url(url)
+    cmd = ["ffmpeg", "-v", "info"]
+    if url.startswith(("http://", "https://")):
+        cmd.extend(["-user_agent", USER_AGENT])
+        if ref:
+            cmd.extend(["-headers", f"Referer: {ref}\r\n"])
+    cmd.extend([
+        "-ss", f"{seek_sec:.2f}",
+        "-i", url,
+        "-frames:v", "1",
+        "-filter_complex",
+        "[0:v]scale=3840:2160:flags=bicubic,split=2[orig][down];"
+        "[down]scale=1920:1080:flags=area,scale=3840:2160:flags=bicubic[up];"
+        "[orig][up]psnr=stats_file=-",
+        "-f", "null", "-",
+    ])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25, check=False)
+        output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        match = re.search(r"psnr_avg:([0-9.]+|inf)", output)
+        if not match:
+            match = re.search(r"average:([0-9.]+|inf)", output)
+        if not match:
+            return True
+        val = match.group(1).lower()
+        if val == "inf":
+            return False
+        psnr_db = float(val)
+        # If downscaling to 1080p and bicubic-upscaling back to 4K yields PSNR > 41.5 dB,
+        # the source 4K frame contains negligible real detail above 1080p (upscaled fake 4K).
+        return psnr_db <= MAX_FAKE_4K_PSNR_DB
+    except Exception:
+        return True
+
+
 # ---------------------------------------------------------------------------
 # Dynamic 4K Seamless-Loop Video Sources (Wallpaper Engine Style)
 # ---------------------------------------------------------------------------
@@ -420,9 +526,16 @@ def fetch_motionbgs_4k(pages: int = MOTIONBGS_PAGES) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
     pattern = re.compile(r"/media/(\d+)/([a-zA-Z0-9._-]+\.3840x2160\.[a-zA-Z0-9]+)")
+    cat_pages = max(2, pages // 5)
     feeds = [
-        ("https://motionbgs.com/popular/page/{page}/", "https://motionbgs.com/popular/", max(1, pages // 2)),
-        ("https://motionbgs.com/page/{page}/", "https://motionbgs.com/", pages),
+        ("https://motionbgs.com/tag:anime/page/{page}/", "https://motionbgs.com/tag:anime/", cat_pages),
+        ("https://motionbgs.com/tag:cyberpunk/page/{page}/", "https://motionbgs.com/tag:cyberpunk/", cat_pages),
+        ("https://motionbgs.com/tag:fantasy/page/{page}/", "https://motionbgs.com/tag:fantasy/", cat_pages),
+        ("https://motionbgs.com/tag:sci-fi/page/{page}/", "https://motionbgs.com/tag:sci-fi/", cat_pages),
+        ("https://motionbgs.com/tag:games/page/{page}/", "https://motionbgs.com/tag:games/", cat_pages),
+        ("https://motionbgs.com/tag:abstract/page/{page}/", "https://motionbgs.com/tag:abstract/", max(2, cat_pages // 2)),
+        ("https://motionbgs.com/tag:cars/page/{page}/", "https://motionbgs.com/tag:cars/", max(2, cat_pages // 2)),
+        ("https://motionbgs.com/popular/page/{page}/", "https://motionbgs.com/popular/", max(2, pages // 3)),
     ]
     for tpl, first_url, max_p in feeds:
         consecutive_failures = 0
@@ -474,21 +587,32 @@ def fetch_mylivewallpapers_4k(pages: int = MYLIVE_PAGES) -> list[dict[str, Any]]
 
     post_urls: list[str] = []
     seen_posts: set[str] = set()
-    for page in range(1, pages + 1):
-        url = f"https://mylivewallpapers.com/tag/4k/page/{page}/" if page > 1 else "https://mylivewallpapers.com/tag/4k/"
-        try:
-            html = http_get_text(url, timeout=18, max_retries=2)
-        except Exception as exc:
-            print(f"[warn] MyLiveWallpapers p{page} failed: {exc}", file=sys.stderr)
-            break
-        matches = post_re.findall(html)
-        if not matches:
-            break
-        for post_url in matches:
-            if post_url not in seen_posts:
-                seen_posts.add(post_url)
-                post_urls.append(post_url)
-        time.sleep(0.3)
+    cat_pages = max(2, pages // 4)
+    mlw_feeds = [
+        ("https://mylivewallpapers.com/anime/page/{page}/", "https://mylivewallpapers.com/anime/", cat_pages),
+        ("https://mylivewallpapers.com/sci-fi/page/{page}/", "https://mylivewallpapers.com/sci-fi/", cat_pages),
+        ("https://mylivewallpapers.com/fantasy/page/{page}/", "https://mylivewallpapers.com/fantasy/", cat_pages),
+        ("https://mylivewallpapers.com/games/page/{page}/", "https://mylivewallpapers.com/games/", cat_pages),
+        ("https://mylivewallpapers.com/abstract/page/{page}/", "https://mylivewallpapers.com/abstract/", max(1, cat_pages // 2)),
+        ("https://mylivewallpapers.com/cars/page/{page}/", "https://mylivewallpapers.com/cars/", max(1, cat_pages // 2)),
+        ("https://mylivewallpapers.com/tag/4k/page/{page}/", "https://mylivewallpapers.com/tag/4k/", max(2, pages // 3)),
+    ]
+    for tpl, first_url, max_p in mlw_feeds:
+        for page in range(1, max_p + 1):
+            url = tpl.format(page=page) if page > 1 else first_url
+            try:
+                html = http_get_text(url, timeout=18, max_retries=2)
+            except Exception as exc:
+                print(f"[warn] MyLiveWallpapers {url} failed: {exc}", file=sys.stderr)
+                break
+            matches = post_re.findall(html)
+            if not matches:
+                break
+            for post_url in matches:
+                if post_url not in seen_posts:
+                    seen_posts.add(post_url)
+                    post_urls.append(post_url)
+            time.sleep(0.25)
 
     for post_url in post_urls[:180]:
         try:
@@ -537,25 +661,31 @@ def fetch_moewalls_4k(pages: int = MOEWALLS_PAGES) -> list[dict[str, Any]]:
 
     post_urls: list[str] = []
     seen_posts: set[str] = set()
-    for page in range(1, pages + 1):
-        url = (
-            f"https://moewalls.com/resolution/3840x2160/page/{page}/"
-            if page > 1
-            else "https://moewalls.com/resolution/3840x2160/"
-        )
-        try:
-            html = http_get_text(url, timeout=18, max_retries=2)
-        except Exception as exc:
-            print(f"[warn] MoeWalls p{page} skipped: {exc}", file=sys.stderr)
-            break
-        matches = post_re.findall(html)
-        if not matches:
-            break
-        for post_url in matches:
-            if post_url not in seen_posts:
-                seen_posts.add(post_url)
-                post_urls.append(post_url)
-        time.sleep(0.35)
+    cat_pages = max(2, pages // 3)
+    moe_feeds = [
+        ("https://moewalls.com/category/anime/page/{page}/", "https://moewalls.com/category/anime/", cat_pages),
+        ("https://moewalls.com/category/fantasy/page/{page}/", "https://moewalls.com/category/fantasy/", cat_pages),
+        ("https://moewalls.com/category/sci-fi/page/{page}/", "https://moewalls.com/category/sci-fi/", cat_pages),
+        ("https://moewalls.com/category/games/page/{page}/", "https://moewalls.com/category/games/", cat_pages),
+        ("https://moewalls.com/category/pixel-art/page/{page}/", "https://moewalls.com/category/pixel-art/", max(1, cat_pages // 2)),
+        ("https://moewalls.com/resolution/3840x2160/page/{page}/", "https://moewalls.com/resolution/3840x2160/", cat_pages),
+    ]
+    for tpl, first_url, max_p in moe_feeds:
+        for page in range(1, max_p + 1):
+            url = tpl.format(page=page) if page > 1 else first_url
+            try:
+                html = http_get_text(url, timeout=18, max_retries=2)
+            except Exception as exc:
+                print(f"[warn] MoeWalls {url} skipped: {exc}", file=sys.stderr)
+                break
+            matches = post_re.findall(html)
+            if not matches:
+                break
+            for post_url in matches:
+                if post_url not in seen_posts:
+                    seen_posts.add(post_url)
+                    post_urls.append(post_url)
+            time.sleep(0.3)
 
     for post_url in post_urls[:120]:
         try:
@@ -603,24 +733,27 @@ def fetch_desktophut_4k(pages: int = DESKTOPHUT_PAGES) -> list[dict[str, Any]]:
 
     post_urls: list[str] = []
     seen_posts: set[str] = set()
-    for page in range(1, pages + 1):
-        url = f"https://www.desktophut.com/search/4k?page={page}"
-        try:
-            html = http_get_text(url, timeout=18, max_retries=2)
-        except Exception as exc:
-            print(f"[warn] DesktopHut p{page} skipped: {exc}", file=sys.stderr)
-            break
-        matches = [
-            u for u in post_re.findall(html)
-            if not any(skip in u.lower() for skip in ("/search", "/category", "/tag", "/page", "/login", "/register"))
-        ]
-        if not matches:
-            break
-        for post_url in matches:
-            if post_url not in seen_posts:
-                seen_posts.add(post_url)
-                post_urls.append(post_url)
-        time.sleep(0.3)
+    cat_pages = max(2, pages // 4)
+    dh_queries = ("anime 4k", "cyberpunk 4k", "fantasy 4k", "sci-fi 4k", "gaming 4k", "abstract 4k")
+    for q in dh_queries:
+        for page in range(1, cat_pages + 1):
+            url = f"https://www.desktophut.com/search/{urllib.parse.quote(q)}?page={page}"
+            try:
+                html = http_get_text(url, timeout=18, max_retries=2)
+            except Exception as exc:
+                print(f"[warn] DesktopHut {q} p{page} skipped: {exc}", file=sys.stderr)
+                break
+            matches = [
+                u for u in post_re.findall(html)
+                if not any(skip in u.lower() for skip in ("/search", "/category", "/tag", "/page", "/login", "/register"))
+            ]
+            if not matches:
+                break
+            for post_url in matches:
+                if post_url not in seen_posts:
+                    seen_posts.add(post_url)
+                    post_urls.append(post_url)
+            time.sleep(0.25)
 
     for post_url in post_urls[:100]:
         try:
@@ -653,6 +786,78 @@ def fetch_desktophut_4k(pages: int = DESKTOPHUT_PAGES) -> list[dict[str, Any]]:
         })
         time.sleep(0.2)
     print(f"[info] DesktopHut 4K candidates: {len(items)}")
+    return items
+
+
+def fetch_wallpaperwaifu_4k(pages: int = WALLPAPERWAIFU_PAGES) -> list[dict[str, Any]]:
+    """WallpaperWaifu WE-style live wallpapers (anime/cyberpunk/fantasy/sci-fi/games)."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    post_re = re.compile(r'href="(https://wallpaperwaifu\.com/[a-z0-9-]+/[a-z0-9-]+-live-wallpaper/)"', re.I)
+    mp4_re = re.compile(r'(https://[a-z0-9.-]*wallpaperwaifu\.com/[^"\'\s<>]+\.mp4)', re.I)
+    img_re = re.compile(r'<meta\s+property="og:image"\s+content="([^"]+)"', re.I)
+    title_re = re.compile(r'<meta\s+property="og:title"\s+content="([^"]+)"', re.I)
+
+    post_urls: list[str] = []
+    seen_posts: set[str] = set()
+    cat_pages = max(2, pages // 3)
+    feeds = [
+        ("https://wallpaperwaifu.com/anime/page/{page}/", "https://wallpaperwaifu.com/anime/", cat_pages),
+        ("https://wallpaperwaifu.com/cyberpunk/page/{page}/", "https://wallpaperwaifu.com/cyberpunk/", cat_pages),
+        ("https://wallpaperwaifu.com/fantasy/page/{page}/", "https://wallpaperwaifu.com/fantasy/", cat_pages),
+        ("https://wallpaperwaifu.com/sci-fi/page/{page}/", "https://wallpaperwaifu.com/sci-fi/", cat_pages),
+        ("https://wallpaperwaifu.com/video-games/page/{page}/", "https://wallpaperwaifu.com/video-games/", cat_pages),
+        ("https://wallpaperwaifu.com/pixel-art/page/{page}/", "https://wallpaperwaifu.com/pixel-art/", max(1, cat_pages // 2)),
+    ]
+    for tpl, first_url, max_p in feeds:
+        for page in range(1, max_p + 1):
+            url = tpl.format(page=page) if page > 1 else first_url
+            try:
+                html = http_get_text(url, timeout=18, max_retries=2)
+            except Exception as exc:
+                print(f"[warn] WallpaperWaifu {url} skipped: {exc}", file=sys.stderr)
+                break
+            matches = post_re.findall(html)
+            if not matches:
+                break
+            for post_url in matches:
+                if post_url not in seen_posts:
+                    seen_posts.add(post_url)
+                    post_urls.append(post_url)
+            time.sleep(0.25)
+
+    for post_url in post_urls[:120]:
+        try:
+            html = http_get_text(post_url, timeout=18, max_retries=2)
+        except Exception:
+            continue
+        mp4s = mp4_re.findall(html)
+        if not mp4s:
+            continue
+        video_url = next((u for u in mp4s if "4k" in u.lower() or "3840" in u.lower()), mp4s[0])
+        slug = post_url.rstrip("/").rsplit("/", 1)[-1]
+        wid = safe_id("waifu", slug)
+        if wid in seen:
+            continue
+        seen.add(wid)
+        t_match = title_re.search(html)
+        title = (t_match.group(1) if t_match else slug.replace("-", " ").title())
+        title = re.sub(r"\s*[-|–]\s*WallpaperWaifu.*$", "", title, flags=re.I)
+        title = re.sub(r"\s+Live Wallpaper$", "", title, flags=re.I).strip()
+        i_match = img_re.search(html)
+        thumb = i_match.group(1) if i_match else ""
+        items.append({
+            "id": wid,
+            "displayName": title[:180] or wid,
+            "downloadUrl": video_url,
+            "thumbnailUrl": thumb,
+            "heroThumbnailUrl": thumb,
+            "width": 3840,
+            "height": 2160,
+            "sizeBytes": 0,
+        })
+        time.sleep(0.2)
+    print(f"[info] WallpaperWaifu 4K candidates: {len(items)}")
     return items
 
 
@@ -1244,6 +1449,8 @@ def verify_videos(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return None
         if not check_seamless_loop(item["downloadUrl"]):
             return None
+        if not check_true_4k_sharpness(item["downloadUrl"], float(meta.get("duration", 0.0)) if meta else 0.0):
+            return None
         if meta:
             item["width"] = meta["width"]
             item["height"] = meta["height"]
@@ -1275,6 +1482,7 @@ def main() -> int:
         + fetch_mylivewallpapers_4k()
         + fetch_moewalls_4k()
         + fetch_desktophut_4k()
+        + fetch_wallpaperwaifu_4k()
         + fetch_apple_aerials_4k()
     )
     fresh_candidates: list[dict[str, Any]] = []
