@@ -16,6 +16,7 @@ permissions:
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -74,6 +75,7 @@ jobs:
           MIN_IMAGE_BPP: "1.5"
           ALLOW_DOCUMENTARY_STATIC: "0"
           MAX_DYNAMIC_VIDEOS: "2000"
+          MIN_STATIC_REFRESH: "600"
           EXISTING_IMAGES_JSON: "prev_images.json"
           EXISTING_VIDEOS_JSON: "prev_videos.json"
           INCLUDE_APPLE_AERIALS: "0"
@@ -88,10 +90,10 @@ jobs:
           MIN_H264_BITRATE_BPS: "8000000"
           WALLPAPERWAIFU_PAGES: "8"
           ENABLE_PLAYWRIGHT: "1"
-          PLAYWRIGHT_MAX_POSTS_PER_SOURCE: "25"
-          VERIFY_VIDEO_WORKERS: "4"
+          PLAYWRIGHT_MAX_POSTS_PER_SOURCE: "15"
+          VERIFY_VIDEO_WORKERS: "6"
           REVERIFY_EXISTING_VIDEOS: ${{ github.event.inputs.reverify_existing || '0' }}
-        run: python3 build_catalog.py dist
+        run: python3 -u build_catalog.py dist
 
       - name: Publish to gh-pages branch
         uses: peaceiris/actions-gh-pages@v4
