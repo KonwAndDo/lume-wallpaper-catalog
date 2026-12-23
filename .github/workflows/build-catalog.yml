@@ -12,6 +12,7 @@ permissions:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -27,37 +28,49 @@ jobs:
           sudo apt-get install -y ffmpeg
           pip install -r requirements.txt
 
-      - name: Restore cached Apple Aerial thumbnails from gh-pages
+      - name: Download existing catalogs for incremental merge
         continue-on-error: true
         run: |
-          mkdir -p dist/thumbs
-          git fetch origin gh-pages --depth=1 || true
-          git checkout origin/gh-pages -- thumbs || true
-          if [ -d thumbs ]; then
-            cp -rn thumbs/. dist/thumbs/ || true
-            rm -rf thumbs
-          fi
+          curl -fsSL "https://cdn.jsdelivr.net/gh/${{ github.repository }}@gh-pages/images.json" -o prev_images.json || true
+          curl -fsSL "https://cdn.jsdelivr.net/gh/${{ github.repository }}@gh-pages/videos.json" -o prev_videos.json || true
 
       - name: Build 4K wallpaper catalog
         env:
+          WALLHAVEN_API_KEY: ${{ secrets.WALLHAVEN_API_KEY }}
+          UNSPLASH_ACCESS_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          LUME_PUBLIC_BASE_URL: https://cdn.jsdelivr.net/gh/${{ github.repository }}@gh-pages
+          TARGET_STATIC_IMAGES: "6000"
+          MAX_STATIC_IMAGES: "12000"
+          MAX_DYNAMIC_VIDEOS: "1200"
+          EXISTING_IMAGES_JSON: "prev_images.json"
+          EXISTING_VIDEOS_JSON: "prev_videos.json"
+          INCLUDE_APPLE_AERIALS: "0"
+          ENABLE_FFPROBE: "1"
+          STRICT_VIDEO_VERIFY: "1"
+          ENABLE_LOOP_CHECK: "1"
+          MAX_LOOP_FRAME_DIFF: "0.18"
+          MIN_HEVC_BITRATE_BPS: "10000000"
+          MIN_H264_BITRATE_BPS: "18000000"
         run: |
-          python3 scripts/build_catalog.py --out-dir dist
+          python3 scripts/build_catalog.py dist
 
       - name: Validate generated JSON files
         run: |
           python3 - << 'EOF'
           import json, pathlib
-          for name in ("videos.json", "images.json", "manifest.json"):
+          for name in ("videos.json", "images.json"):
               p = pathlib.Path("dist") / name
               assert p.exists(), f"Missing {name}"
               data = json.loads(p.read_text(encoding="utf-8"))
-              if name != "manifest.json":
-                  assert isinstance(data.get("wallpapers"), list), f"Invalid schema in {name}"
-                  print(f"{name}: {len(data['wallpapers'])} items")
+              assert isinstance(data.get("wallpapers"), list) and data["wallpapers"], f"Invalid schema in {name}"
+              print(f"{name}: {len(data['wallpapers'])} items")
+              hosts = {}
+              for item in data["wallpapers"]:
+                  url = item.get("downloadUrl") or ""
+                  host = url.split("/")[2] if "://" in url else "unknown"
+                  hosts[host] = hosts.get(host, 0) + 1
+              print("  sources:", ", ".join(f"{k}={v}" for k, v in sorted(hosts.items(), key=lambda kv: -kv[1])))
           EOF
 
       - name: Deploy dist/ to gh-pages

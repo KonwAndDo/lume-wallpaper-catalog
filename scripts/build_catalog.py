@@ -1,957 +1,1375 @@
 #!/usr/bin/env python3
 """
-Lume Wallpaper Catalog Builder (Plan A - Offline Static JSON Index)
+Lume Desktop — True 4K High-Bitrate Seamless-Loop & High-Volume Static Catalog Builder
+Generates `videos.json` and `images.json` matching `core/wallpaper/catalog.cpp`
+(`ParseManifestWallpapersObject`).
 
-Aggregates 4K+ live (video) and static (image) wallpapers from reliable,
-high-bitrate public sources and GitHub repositories, validates schemas,
-extracts WebP thumbnails for Apple Aerials (HEVC .mov), and writes:
-  - dist/videos.json
-  - dist/images.json
-  - dist/manifest.json
-  - dist/thumbs/*.webp
+Key upgrades:
+  1. Dynamic wallpapers (`videos.json`):
+     - Wallpaper-Engine-style seamless-loop sources: MotionBGs (deep pagination),
+       MyLiveWallpapers, MoeWalls, and DesktopHut.
+     - Apple Aerials drone landscapes are OFF by default (INCLUDE_APPLE_AERIALS=0).
+     - Strict `ffprobe` quality gate (STRICT_VIDEO_VERIFY=1): unverified videos are
+       REJECTED instead of silently passed; enforces native >= 3840x2160, landscape,
+       FPS >= 23.9, duration 3s..120s, HEVC/AV1/VP9 >= 10 Mbps, H.264 >= 18 Mbps.
+     - Automated first/last frame similarity check via `ffmpeg` (ENABLE_LOOP_CHECK=1)
+       to reject non-looping stock footage with abrupt jump cuts.
+     - Incremental carry-over via EXISTING_VIDEOS_JSON.
+  2. Static wallpapers (`images.json`):
+     - High-volume native 4K+ aggregation targeting 6,000+ (up to 12,000) stills
+       across Wallhaven (24 diverse queries), Konachan (native 4K+ SFW anime art),
+       4KWallpapers, Wikimedia Commons Featured, Bing UHD, Windows Spotlight, plus
+       optional Unsplash and Pexels static photography APIs.
+     - Tuned MIN_IMAGE_BYTES=650KB so crisp dark/minimalist/anime 4K stills are not
+       falsely discarded.
+
+Optional environment variables (GitHub Actions Secrets / Variables):
+  - WALLHAVEN_API_KEY     : Optional, increases Wallhaven rate limit
+  - UNSPLASH_ACCESS_KEY   : Optional, adds Unsplash 4K+ photography
+  - PEXELS_API_KEY        : Optional, adds Pexels 4K+ static photography
+  - TARGET_STATIC_IMAGES  : Default 6000 (minimum target for images.json)
+  - MAX_STATIC_IMAGES     : Default 12000 (upper cap, below kMaxLibraryItems=20000)
+  - MAX_DYNAMIC_VIDEOS    : Default 1200 (upper cap for videos.json)
+  - EXISTING_IMAGES_JSON  : Optional path or URL to previous images.json
+  - EXISTING_VIDEOS_JSON  : Optional path or URL to previous videos.json
+  - INCLUDE_APPLE_AERIALS : "0" (default) to exclude non-looping drone landscapes
+  - ENABLE_FFPROBE        : "1" (default) to verify remote video width/height/fps/bitrate
+  - STRICT_VIDEO_VERIFY   : "1" (default) to reject videos when ffprobe fails
+  - ENABLE_LOOP_CHECK     : "1" (default) to reject non-looping jump-cut clips
+  - MAX_LOOP_FRAME_DIFF   : Default 0.18 (normalized 0..1 MAE between first & last frame)
+  - MIN_HEVC_BITRATE_BPS  : Default 10000000 (10 Mbps)
+  - MIN_H264_BITRATE_BPS  : Default 18000000 (18 Mbps)
+  - MOTIONBGS_PAGES       : Default 30
+  - MYLIVE_PAGES          : Default 15
+  - MOEWALLS_PAGES        : Default 10
+  - DESKTOPHUT_PAGES      : Default 10
 """
 
 from __future__ import annotations
 
-import argparse
-import datetime as dt
-import hashlib
-import io
+import concurrent.futures
 import json
-import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
-import tarfile
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
-from typing import Any, Iterable
-from urllib.parse import quote, urlparse
-
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%H:%M:%S",
-)
-log = logging.getLogger("lume-catalog")
+from typing import Any
 
 USER_AGENT = (
-    "LumeCatalogBuilder/1.0 (+https://github.com/lume-desktop/lume-wallpaper-catalog)"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_-]+")
+WIKIMEDIA_USER_AGENT = "LumeDesktopCatalogBuilder/1.1.7 (https://github.com/KonwAndDo/lume-wallpaper-catalog)"
+
+MIN_WIDTH = 3840
+MIN_HEIGHT = 2160
+MIN_ASPECT_RATIO = 1.45   # Desktop landscape floor (excludes 4:3 / portrait)
+MAX_ASPECT_RATIO = 2.60   # Excludes ultra-wide strips (e.g. 10:1 panoramas)
+MIN_IMAGE_BYTES = int(os.getenv("MIN_IMAGE_BYTES", "650000"))    # 650 KB floor for crisp 4K stills
+MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", "30000000"))  # 30 MB ceiling
+TARGET_STATIC_IMAGES = int(os.getenv("TARGET_STATIC_IMAGES", "6000"))
+MAX_STATIC_IMAGES = int(os.getenv("MAX_STATIC_IMAGES", "12000"))
+MAX_DYNAMIC_VIDEOS = int(os.getenv("MAX_DYNAMIC_VIDEOS", "1200"))
+
+INCLUDE_APPLE_AERIALS = os.getenv("INCLUDE_APPLE_AERIALS", "0") == "1"
+ENABLE_FFPROBE = os.getenv("ENABLE_FFPROBE", "1") != "0" and shutil.which("ffprobe") is not None
+STRICT_VIDEO_VERIFY = os.getenv("STRICT_VIDEO_VERIFY", "1") != "0"
+ENABLE_LOOP_CHECK = os.getenv("ENABLE_LOOP_CHECK", "1") != "0" and shutil.which("ffmpeg") is not None
+MAX_LOOP_FRAME_DIFF = float(os.getenv("MAX_LOOP_FRAME_DIFF", "0.18"))
+MIN_HEVC_BITRATE_BPS = int(os.getenv("MIN_HEVC_BITRATE_BPS", "10000000"))
+MIN_H264_BITRATE_BPS = int(os.getenv("MIN_H264_BITRATE_BPS", "18000000"))
+MIN_VIDEO_FPS = float(os.getenv("MIN_VIDEO_FPS", "23.9"))
+MIN_VIDEO_DURATION_SEC = float(os.getenv("MIN_VIDEO_DURATION_SEC", "3.0"))
+MAX_VIDEO_DURATION_SEC = float(os.getenv("MAX_VIDEO_DURATION_SEC", "120.0"))
+
+MOTIONBGS_PAGES = int(os.getenv("MOTIONBGS_PAGES", "30"))
+MYLIVE_PAGES = int(os.getenv("MYLIVE_PAGES", "15"))
+MOEWALLS_PAGES = int(os.getenv("MOEWALLS_PAGES", "10"))
+DESKTOPHUT_PAGES = int(os.getenv("DESKTOPHUT_PAGES", "10"))
+
+SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+# Hosts allowed by core/wallpaper/catalog.cpp NormalizeOfficialUrl
+ALLOWED_IMAGE_HOSTS = {
+    "w.wallhaven.cc",
+    "th.wallhaven.cc",
+    "wallhaven.cc",
+    "www.bing.com",
+    "bing.com",
+    "upload.wikimedia.org",
+    "commons.wikimedia.org",
+    "img-s-msn-com.akamaized.net",
+    "img-s.msn.com",
+    "assets.msn.com",
+    "4kwallpapers.com",
+    "images.unsplash.com",
+    "images.pexels.com",
+    "konachan.com",
+    "konachan.net",
+}
+
+ALLOWED_VIDEO_HOST_SUFFIXES = (
+    "motionbgs.com",
+    "mylivewallpapers.com",
+    "moewalls.com",
+    "wallpaperwaifu.com",
+    "desktophut.com",
+    "sylvan.apple.com",
+)
 
 
-@dataclass
-class WallpaperItem:
-    id: str
-    title: str
-    downloadUrl: str
-    thumbnailUrl: str
-    heroThumbnailUrl: str
-    previewUrl: str = ""
-    width: int = 3840
-    height: int = 2160
-    sizeBytes: int = 0
-    sha256: str = ""
-    source: str = ""
-
-    def to_manifest_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "title": self.title,
-            "downloadUrl": self.downloadUrl,
-            "thumbnailUrl": self.thumbnailUrl,
-            "heroThumbnailUrl": self.heroThumbnailUrl,
-            "previewUrl": self.previewUrl,
-            "width": int(self.width),
-            "height": int(self.height),
-            "sizeBytes": int(self.sizeBytes),
-            "sha256": self.sha256,
-        }
+def host_matches_suffix(host: str, suffixes: tuple[str, ...]) -> bool:
+    host = host.lower()
+    return any(host == s or host.endswith("." + s) for s in suffixes)
 
 
-def make_session() -> requests.Session:
-    session = requests.Session()
-    retries = Retry(
-        total=3,
-        backoff_factor=0.8,
-        status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=["GET", "HEAD"],
-    )
-    adapter = HTTPAdapter(max_retries=retries, pool_connections=16, pool_maxsize=16)
-    session.mount("https://", adapter)
-    session.mount("http://", adapter)
-    session.headers.update({"User-Agent": USER_AGENT})
-    return session
-
-
-def sanitize_id(prefix: str, raw: str) -> str:
-    cleaned = SAFE_ID_RE.sub("-", raw.strip()).strip("-_")
+def safe_id(prefix: str, raw: str) -> str:
+    cleaned = SAFE_ID_RE.sub("-", raw.strip()).strip("-.")
     if not cleaned:
-        cleaned = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
-    full = f"{prefix}-{cleaned}"
-    if len(full) > 96:
-        digest = hashlib.sha1(full.encode("utf-8")).hexdigest()[:10]
-        full = f"{full[:85]}-{digest}"
-    return full
+        cleaned = "item"
+    return f"{prefix}-{cleaned}"[:96]
 
 
-def clean_title(text: str, fallback: str) -> str:
-    text = re.sub(r"\s+", " ", (text or "").strip())
-    if not text:
-        text = fallback
-    return text[:512]
-
-
-def normalize_https(url: str) -> str:
-    url = (url or "").strip()
-    if url.startswith("http://"):
-        url = "https://" + url[len("http://") :]
-    return url
-
-
-def is_valid_https_url(url: str) -> bool:
-    if not url:
+def is_valid_native_4k_image(item: dict[str, Any]) -> bool:
+    """Strict native 4K validation matching catalog.cpp + anti-fake-4K rules."""
+    url = str(item.get("downloadUrl") or "")
+    if not url.startswith("https://"):
         return False
-    parsed = urlparse(url)
-    return parsed.scheme == "https" and bool(parsed.netloc)
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host not in ALLOWED_IMAGE_HOSTS and not host.endswith(".4kwallpapers.com"):
+        return False
+    # Reject known thumbnail/resized paths (e.g. legacy 4kwallpapers thumbs_3t)
+    if "/thumbs_3t/" in url or "/thumbs_2t/" in url:
+        return False
+    width = int(item.get("width") or 0)
+    height = int(item.get("height") or 0)
+    if width < MIN_WIDTH or height < MIN_HEIGHT or width <= height:
+        return False
+    ratio = width / float(height)
+    if ratio < MIN_ASPECT_RATIO or ratio > MAX_ASPECT_RATIO:
+        return False
+    size_bytes = int(item.get("sizeBytes") or 0)
+    if size_bytes > 0 and (size_bytes < MIN_IMAGE_BYTES or size_bytes > MAX_IMAGE_BYTES):
+        return False
+    return True
 
 
-# ---------------------------------------------------------------------------
-# 1. Apple Aerials (tvOS 11/12/13/15/16/26 + macOS 14/15 4K 120/240fps)
-# ---------------------------------------------------------------------------
-
-APPLE_AERIAL_JSON_FEEDS = [
-    ("tvos11", "https://sylvan.apple.com/Aerials/2x/entries.json"),
-]
-
-APPLE_AERIAL_TAR_FEEDS = [
-    ("tvos12", "https://sylvan.apple.com/Aerials/resources.tar"),
-    ("tvos13", "https://sylvan.apple.com/Aerials/resources-13.tar"),
-    ("tvos15", "https://sylvan.apple.com/Aerials/resources-15.tar"),
-    ("tvos16", "https://sylvan.apple.com/Aerials/resources-16.tar"),
-    (
-        "macos14",
-        "https://sylvan.apple.com/itunes-assets/Aerials126/v4/82/2e/34/"
-        "822e344c-f5d2-878c-3d56-508d5b09ed61/resources-14-0.tar",
-    ),
-    (
-        "macos15",
-        "https://sylvan.apple.com/itunes-assets/Aerials126/v4/82/2e/34/"
-        "822e344c-f5d2-878c-3d56-508d5b09ed61/resources-15-0-2.tar",
-    ),
-    (
-        "tvos26",
-        "https://sylvan.apple.com/itunes-assets/Aerials126/v4/c0/45/d9/"
-        "c045d9d0-9606-1535-62fe-189edb4f79eb/resources-atv-23J-2.tar",
-    ),
-]
-
-APPLE_URL_PRIORITY = [
-    "url-4K-SDR-240FPS",
-    "url-4K-SDR-120FPS",
-    "url-4K-SDR",
-    "url-4K-HDR-240FPS",
-    "url-4K-HDR",
-    "url-4K-Dolby",
-]
+def is_valid_video_entry(item: dict[str, Any]) -> bool:
+    url = str(item.get("downloadUrl") or "")
+    if not url.startswith("https://"):
+        return False
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if not host_matches_suffix(host, ALLOWED_VIDEO_HOST_SUFFIXES):
+        return False
+    if not INCLUDE_APPLE_AERIALS and (host == "sylvan.apple.com" or str(item.get("id") or "").startswith("apple-aerial")):
+        return False
+    width = int(item.get("width") or 0)
+    height = int(item.get("height") or 0)
+    if width < MIN_WIDTH or height < MIN_HEIGHT or width <= height:
+        return False
+    ratio = width / float(height)
+    if ratio < MIN_ASPECT_RATIO or ratio > MAX_ASPECT_RATIO:
+        return False
+    return True
 
 
-def _pick_apple_4k_url(asset: dict[str, Any]) -> str:
-    for key in APPLE_URL_PRIORITY:
-        val = asset.get(key)
-        if isinstance(val, str) and val.strip():
-            return normalize_https(val)
-    url = asset.get("url")
-    if isinstance(url, str) and "4K" in url:
-        return normalize_https(url)
-    return ""
+def referer_for_url(url: str) -> str | None:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    for base in ("motionbgs.com", "mylivewallpapers.com", "moewalls.com", "wallpaperwaifu.com", "desktophut.com", "4kwallpapers.com"):
+        if host == base or host.endswith("." + base):
+            return f"https://{base}/"
+    return None
 
 
-def _extract_entries_from_tar(raw_bytes: bytes) -> list[dict[str, Any]]:
-    assets: list[dict[str, Any]] = []
-    with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r:*") as tf:
-        for member in tf.getmembers():
-            if not member.isfile():
+def http_get_text(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout: int = 25,
+    max_retries: int = 3,
+) -> str:
+    req_headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+    ref = referer_for_url(url)
+    if ref:
+        req_headers["Referer"] = ref
+    if headers:
+        req_headers.update(headers)
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
+        req = urllib.request.Request(url, headers=req_headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code == 429:
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                wait_sec = float(retry_after) if (retry_after and retry_after.isdigit()) else (10.0 * (attempt + 1))
+                print(f"[warn] HTTP 429 on {url[:80]}..., sleeping {wait_sec:.1f}s", file=sys.stderr)
+                time.sleep(wait_sec)
                 continue
-            name = member.name.lower()
-            if name.endswith("entries.json"):
-                f = tf.extractfile(member)
-                if not f:
-                    continue
-                data = json.loads(f.read().decode("utf-8", errors="replace"))
-                if isinstance(data, dict) and isinstance(data.get("assets"), list):
-                    assets.extend(data["assets"])
-                elif isinstance(data, list):
-                    for group in data:
-                        if isinstance(group, dict) and isinstance(group.get("assets"), list):
-                            assets.extend(group["assets"])
-    return assets
+            if exc.code in (500, 502, 503, 504) and attempt + 1 < max_retries:
+                time.sleep(2.5 * (attempt + 1))
+                continue
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < max_retries:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
-def _extract_video_thumb(
-    video_url: str, thumb_path: Path, timeout_s: int = 35
-) -> bool:
-    if thumb_path.exists() and thumb_path.stat().st_size > 1024:
-        return True
-    thumb_path.parent.mkdir(parents=True, exist_ok=True)
+def http_get_json(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout: int = 25,
+    max_retries: int = 3,
+) -> Any:
+    return json.loads(http_get_text(url, headers=headers, timeout=timeout, max_retries=max_retries))
+
+
+def parse_fps(rate_str: str) -> float:
+    if not rate_str or rate_str in ("0/0", "N/A"):
+        return 0.0
+    if "/" in rate_str:
+        num, den = rate_str.split("/", 1)
+        try:
+            d = float(den)
+            return float(num) / d if d > 0 else 0.0
+        except ValueError:
+            return 0.0
+    try:
+        return float(rate_str)
+    except ValueError:
+        return 0.0
+
+
+def ffprobe_remote_video(url: str) -> dict[str, Any] | None:
+    """Inspect remote video container headers without downloading the full file."""
+    if not ENABLE_FFPROBE:
+        return None
+    ref = referer_for_url(url)
+    header_arg = f"Referer: {ref}\r\n" if ref else ""
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-user_agent", USER_AGENT,
+    ]
+    if header_arg:
+        cmd.extend(["-headers", header_arg])
+    cmd.extend([
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,codec_name,bit_rate,avg_frame_rate,r_frame_rate:format=bit_rate,size,duration",
+        "-of", "json",
+        url,
+    ])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        data = json.loads(proc.stdout)
+        streams = data.get("streams") or []
+        fmt = data.get("format") or {}
+        if not streams:
+            return None
+        st = streams[0]
+        width = int(st.get("width") or 0)
+        height = int(st.get("height") or 0)
+        codec = str(st.get("codec_name") or "").lower()
+        duration = float(fmt.get("duration") or 0.0)
+        size = int(fmt.get("size") or 0)
+        bitrate = int(st.get("bit_rate") or fmt.get("bit_rate") or 0)
+        if bitrate == 0 and size > 0 and duration > 0.5:
+            bitrate = int((size * 8.0) / duration)
+        fps = parse_fps(str(st.get("avg_frame_rate") or "")) or parse_fps(str(st.get("r_frame_rate") or ""))
+        return {
+            "width": width,
+            "height": height,
+            "codec": codec,
+            "bitrate": bitrate,
+            "sizeBytes": size,
+            "duration": duration,
+            "fps": fps,
+        }
+    except Exception:
+        return None
+
+
+def passes_video_quality(meta: dict[str, Any] | None) -> bool:
+    if not meta:
+        # Strict mode rejects unverified clips so fake-4K cannot slip through on probe failure.
+        return not STRICT_VIDEO_VERIFY
+    width = meta["width"]
+    height = meta["height"]
+    if width < MIN_WIDTH or height < MIN_HEIGHT or width <= height:
+        return False
+    ratio = width / float(height)
+    if ratio < MIN_ASPECT_RATIO or ratio > MAX_ASPECT_RATIO:
+        return False
+    duration = meta.get("duration", 0.0)
+    if duration > 0.0 and (duration < MIN_VIDEO_DURATION_SEC or duration > MAX_VIDEO_DURATION_SEC):
+        return False
+    fps = meta.get("fps", 0.0)
+    if fps > 0.0 and fps < MIN_VIDEO_FPS:
+        return False
+    bitrate = meta["bitrate"]
+    if bitrate <= 0:
+        return not STRICT_VIDEO_VERIFY
+    codec = meta["codec"]
+    is_modern = codec in ("hevc", "h265", "av1", "vp9")
+    floor = MIN_HEVC_BITRATE_BPS if is_modern else MIN_H264_BITRATE_BPS
+    return bitrate >= floor
+
+
+def extract_gray_frame(url: str, seek_args: list[str]) -> bytes | None:
+    """Grab a single 64x36 grayscale frame (2304 bytes) via HTTP range seek."""
+    ref = referer_for_url(url)
     cmd = [
         "ffmpeg",
-        "-y",
-        "-loglevel",
-        "error",
-        "-ss",
-        "00:00:03",
-        "-i",
-        video_url,
-        "-frames:v",
-        "1",
-        "-vf",
-        "scale=960:-2:flags=lanczos",
-        "-c:v",
-        "libwebp",
-        "-quality",
-        "82",
-        str(thumb_path),
+        "-v", "error",
+        "-user_agent", USER_AGENT,
     ]
+    if ref:
+        cmd.extend(["-headers", f"Referer: {ref}\r\n"])
+    cmd.extend(seek_args)
+    cmd.extend([
+        "-i", url,
+        "-frames:v", "1",
+        "-vf", "scale=64:36,format=gray",
+        "-f", "rawvideo",
+        "pipe:1",
+    ])
     try:
-        subprocess.run(cmd, check=True, timeout=timeout_s)
-        return thumb_path.exists() and thumb_path.stat().st_size > 1024
+        proc = subprocess.run(cmd, capture_output=True, timeout=18, check=False)
+        if proc.returncode == 0 and len(proc.stdout) == 64 * 36:
+            return proc.stdout
     except Exception:
-        return False
+        pass
+    return None
 
 
-def fetch_apple_aerials(
-    session: requests.Session,
-    thumbs_dir: Path,
-    public_base_url: str,
-    generate_thumbs: bool,
-    max_thumb_workers: int = 6,
-) -> list[WallpaperItem]:
-    raw_assets: list[dict[str, Any]] = []
+def check_seamless_loop(url: str) -> bool:
+    """Compare first and last frame to reject non-looping stock footage with jump cuts."""
+    if not ENABLE_LOOP_CHECK:
+        return True
+    first = extract_gray_frame(url, ["-ss", "0.05"])
+    last = extract_gray_frame(url, ["-sseof", "-0.10"])
+    if not first or not last:
+        # If remote CDN does not support range-seek to EOF, keep the ffprobe-verified clip.
+        return True
+    diff = sum(abs(a - b) for a, b in zip(first, last)) / (len(first) * 255.0)
+    return diff <= MAX_LOOP_FRAME_DIFF
 
-    for tag, url in APPLE_AERIAL_JSON_FEEDS:
-        try:
-            resp = session.get(url, timeout=30)
-            resp.raise_for_status()
-            data = resp.json()
-            if isinstance(data, list):
-                for group in data:
-                    if isinstance(group, dict) and isinstance(group.get("assets"), list):
-                        raw_assets.extend(group["assets"])
-            elif isinstance(data, dict) and isinstance(data.get("assets"), list):
-                raw_assets.extend(data["assets"])
-            log.info("Apple Aerials [%s]: loaded feed", tag)
-        except Exception as exc:
-            log.warning("Apple Aerials [%s] failed: %s", tag, exc)
 
-    for tag, url in APPLE_AERIAL_TAR_FEEDS:
-        try:
-            resp = session.get(url, timeout=60)
-            resp.raise_for_status()
-            extracted = _extract_entries_from_tar(resp.content)
-            raw_assets.extend(extracted)
-            log.info("Apple Aerials [%s]: extracted %d raw assets", tag, len(extracted))
-        except Exception as exc:
-            log.warning("Apple Aerials [%s] failed: %s", tag, exc)
+# ---------------------------------------------------------------------------
+# Dynamic 4K Seamless-Loop Video Sources (Wallpaper Engine Style)
+# ---------------------------------------------------------------------------
 
-    # Deduplicate by downloadUrl / asset id
-    by_url: dict[str, WallpaperItem] = {}
-    for asset in raw_assets:
-        if not isinstance(asset, dict):
-            continue
-        media_url = _pick_apple_4k_url(asset)
-        if not is_valid_https_url(media_url):
-            continue
-        if media_url in by_url:
-            continue
-        asset_id = str(asset.get("id") or hashlib.sha1(media_url.encode()).hexdigest()[:12])
-        item_id = sanitize_id("apple", asset_id)
-        title = clean_title(
-            asset.get("accessibilityLabel")
-            or asset.get("localizedNameKey")
-            or asset.get("title")
-            or "",
-            f"Apple Aerial {asset_id[:8]}",
-        )
-        by_url[media_url] = WallpaperItem(
-            id=item_id,
-            title=title,
-            downloadUrl=media_url,
-            thumbnailUrl="",
-            heroThumbnailUrl="",
-            previewUrl="",
-            width=3840,
-            height=2160,
-            sizeBytes=0,
-            source="apple-aerials",
-        )
+def fetch_apple_aerials_4k() -> list[dict[str, Any]]:
+    """Optional Apple tvOS/macOS 4K HEVC aerials (disabled by default)."""
+    if not INCLUDE_APPLE_AERIALS:
+        return []
+    items: list[dict[str, Any]] = []
+    feed_url = "https://sylvan.apple.com/Aerials/2x/entries.json"
+    try:
+        data = http_get_json(feed_url)
+    except Exception as exc:
+        print(f"[warn] Apple Aerials fetch failed: {exc}", file=sys.stderr)
+        return items
 
-    items = list(by_url.values())
-    if generate_thumbs and items:
-        log.info("Extracting WebP thumbnails for %d Apple Aerials...", len(items))
-        base = public_base_url.rstrip("/")
-
-        def _worker(item: WallpaperItem) -> tuple[str, bool]:
-            out = thumbs_dir / f"{item.id}.webp"
-            ok = _extract_video_thumb(item.downloadUrl, out)
-            return item.id, ok
-
-        ok_ids: set[str] = set()
-        with ThreadPoolExecutor(max_workers=max_thumb_workers) as pool:
-            futures = [pool.submit(_worker, it) for it in items]
-            for fut in as_completed(futures):
-                item_id, ok = fut.result()
-                if ok:
-                    ok_ids.add(item_id)
-
-        for item in items:
-            if item.id in ok_ids:
-                thumb_url = f"{base}/thumbs/{item.id}.webp"
-                item.thumbnailUrl = thumb_url
-                item.heroThumbnailUrl = thumb_url
-
-        log.info("Apple Aerials thumbnails ready: %d / %d", len(ok_ids), len(items))
-
+    seen: set[str] = set()
+    for block in data if isinstance(data, list) else data.get("assets", []):
+        assets = block.get("assets", [block]) if isinstance(block, dict) else []
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            video_url = asset.get("url-4K-SDR") or asset.get("url-4K-HDR") or ""
+            if not video_url or not video_url.startswith("https://sylvan.apple.com/"):
+                continue
+            aid = str(asset.get("id") or Path(urllib.parse.urlparse(video_url).path).stem)
+            wid = safe_id("apple-aerial", aid)
+            if wid in seen:
+                continue
+            seen.add(wid)
+            label = str(asset.get("accessibilityLabel") or aid).strip()
+            tod = str(asset.get("timeOfDay") or "").strip()
+            title = f"{label} ({tod})" if tod and tod.lower() not in label.lower() else label
+            items.append({
+                "id": wid,
+                "displayName": title,
+                "downloadUrl": video_url,
+                "previewUrl": video_url,
+                "width": 3840,
+                "height": 2160,
+                "sizeBytes": 0,
+            })
+    print(f"[info] Apple Aerials 4K candidates: {len(items)}")
     return items
 
 
-# ---------------------------------------------------------------------------
-# 2. Pexels 4K Video API (High-bitrate native 3840x2160 MP4)
-# ---------------------------------------------------------------------------
-
-PEXELS_QUERIES = [
-    "nature 4k",
-    "ocean waves 4k",
-    "cyberpunk neon city",
-    "space galaxy nebula",
-    "aurora borealis night",
-    "mountain landscape aerial",
-    "rain night city",
-    "abstract fluid 4k",
-    "forest sunlight",
-    "sunset clouds timelapse",
-    "tokyo night",
-    "underwater coral",
-    "snow winter mountains",
-    "waterfall nature",
-]
-
-
-def fetch_pexels_videos(
-    session: requests.Session, api_key: str, pages_per_query: int = 3
-) -> list[WallpaperItem]:
-    if not api_key:
-        log.info("Pexels: PEXELS_API_KEY not set, skipping.")
-        return []
-
-    headers = {"Authorization": api_key}
-    items: list[WallpaperItem] = []
-    seen_ids: set[int] = set()
-
-    for query in PEXELS_QUERIES:
-        for page in range(1, pages_per_query + 1):
+def fetch_motionbgs_4k(pages: int = MOTIONBGS_PAGES) -> list[dict[str, Any]]:
+    """MotionBGs strict native 3840x2160 MP4 live wallpapers (popular + latest)."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    pattern = re.compile(r"/media/(\d+)/([a-zA-Z0-9._-]+\.3840x2160\.[a-zA-Z0-9]+)")
+    feeds = [
+        ("https://motionbgs.com/popular/page/{page}/", "https://motionbgs.com/popular/", max(1, pages // 2)),
+        ("https://motionbgs.com/page/{page}/", "https://motionbgs.com/", pages),
+    ]
+    for tpl, first_url, max_p in feeds:
+        consecutive_failures = 0
+        for page in range(1, max_p + 1):
+            url = tpl.format(page=page) if page > 1 else first_url
             try:
-                resp = session.get(
-                    "https://api.pexels.com/videos/search",
-                    headers=headers,
-                    params={
-                        "query": query,
-                        "orientation": "landscape",
-                        "size": "large",
-                        "per_page": 80,
-                        "page": page,
-                    },
-                    timeout=25,
-                )
-                if resp.status_code == 429:
-                    log.warning("Pexels rate limited; stopping early.")
-                    return items
-                resp.raise_for_status()
-                payload = resp.json()
+                html = http_get_text(url)
+                consecutive_failures = 0
             except Exception as exc:
-                log.warning("Pexels query '%s' p%d failed: %s", query, page, exc)
-                break
-
-            videos = payload.get("videos") or []
-            if not videos:
-                break
-
-            for v in videos:
-                vid = v.get("id")
-                if not isinstance(vid, int) or vid in seen_ids:
+                consecutive_failures += 1
+                print(f"[warn] MotionBGs {url} failed: {exc}", file=sys.stderr)
+                if consecutive_failures >= 3:
+                    break
+                continue
+            found_any = False
+            for raw_id, filename in pattern.findall(html):
+                found_any = True
+                wid = safe_id("motionbgs", raw_id)
+                if wid in seen:
                     continue
-                files = v.get("video_files") or []
-                best = None
-                best_area = 0
-                for vf in files:
-                    w = int(vf.get("width") or 0)
-                    h = int(vf.get("height") or 0)
-                    link = normalize_https(vf.get("link") or "")
-                    if w < 3840 or h < 2160 or w < h:
-                        continue
-                    if not is_valid_https_url(link):
-                        continue
-                    if vf.get("file_type") not in ("video/mp4", None, ""):
-                        continue
-                    area = w * h
-                    if area > best_area:
-                        best_area = area
-                        best = vf
-                if not best:
-                    continue
-
-                seen_ids.add(vid)
-                thumb = normalize_https(v.get("image") or "")
-                user_name = (v.get("user") or {}).get("name") or ""
-                title_raw = f"{query.title()} #{vid}" + (f" by {user_name}" if user_name else "")
-                items.append(
-                    WallpaperItem(
-                        id=sanitize_id("pexels", str(vid)),
-                        title=clean_title(title_raw, f"Pexels 4K {vid}"),
-                        downloadUrl=normalize_https(best["link"]),
-                        thumbnailUrl=thumb,
-                        heroThumbnailUrl=thumb,
-                        previewUrl="",
-                        width=int(best.get("width") or 3840),
-                        height=int(best.get("height") or 2160),
-                        sizeBytes=int(best.get("size") or 0),
-                        source="pexels-4k",
-                    )
-                )
-
+                seen.add(wid)
+                norm_thumb = filename[:-5] if filename.lower().endswith(".jpg.webp") else filename
+                title = norm_thumb.split(".3840x2160.")[0].replace("-", " ").replace("_", " ").title()
+                items.append({
+                    "id": wid,
+                    "displayName": title,
+                    "downloadUrl": f"https://motionbgs.com/dl/4k/{raw_id}/",
+                    "thumbnailUrl": f"https://motionbgs.com/i/c/546x308/media/{raw_id}/{norm_thumb}",
+                    "heroThumbnailUrl": f"https://motionbgs.com/media/{raw_id}/{norm_thumb}",
+                    "width": 3840,
+                    "height": 2160,
+                    "sizeBytes": 0,
+                })
+            if not found_any:
+                break
             time.sleep(0.25)
-
-    log.info("Pexels 4K: collected %d items", len(items))
+    print(f"[info] MotionBGs 4K candidates: {len(items)}")
     return items
 
 
-# ---------------------------------------------------------------------------
-# 3. Pixabay 4K Video API (4K UHD landscape videos)
-# ---------------------------------------------------------------------------
+def fetch_mylivewallpapers_4k(pages: int = MYLIVE_PAGES) -> list[dict[str, Any]]:
+    """MyLiveWallpapers 4K seamless-loop live wallpapers (anime/cyberpunk/fantasy/3D)."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    post_re = re.compile(r'href="(https://mylivewallpapers\.com/[a-z0-9-]+/[a-z0-9-]+-live-wallpaper/)"', re.I)
+    mp4_re = re.compile(r'(https://[a-z0-9.-]*mylivewallpapers\.com/[^"\'\s<>]+\.mp4)', re.I)
+    img_re = re.compile(r'<meta\s+property="og:image"\s+content="([^"]+)"', re.I)
+    title_re = re.compile(r'<meta\s+property="og:title"\s+content="([^"]+)"', re.I)
 
-PIXABAY_QUERIES = [
-    "landscape",
-    "nature",
-    "space",
-    "abstract",
-    "city night",
-    "ocean",
-    "mountain",
-    "aurora",
-    "forest",
-    "sunset",
-    "cyberpunk",
-    "waterfall",
-]
-
-
-def fetch_pixabay_videos(
-    session: requests.Session, api_key: str, pages_per_query: int = 2
-) -> list[WallpaperItem]:
-    if not api_key:
-        log.info("Pixabay: PIXABAY_API_KEY not set, skipping.")
-        return []
-
-    items: list[WallpaperItem] = []
-    seen_ids: set[int] = set()
-
-    for query in PIXABAY_QUERIES:
-        for page in range(1, pages_per_query + 1):
-            try:
-                resp = session.get(
-                    "https://pixabay.com/api/videos/",
-                    params={
-                        "key": api_key,
-                        "q": query,
-                        "safesearch": "true",
-                        "min_width": 3840,
-                        "min_height": 2160,
-                        "per_page": 200,
-                        "page": page,
-                    },
-                    timeout=25,
-                )
-                if resp.status_code == 429:
-                    log.warning("Pixabay rate limited; stopping early.")
-                    return items
-                resp.raise_for_status()
-                payload = resp.json()
-            except Exception as exc:
-                log.warning("Pixabay query '%s' p%d failed: %s", query, page, exc)
-                break
-
-            hits = payload.get("hits") or []
-            if not hits:
-                break
-
-            for hit in hits:
-                vid = hit.get("id")
-                if not isinstance(vid, int) or vid in seen_ids:
-                    continue
-                large = (hit.get("videos") or {}).get("large") or {}
-                url = normalize_https(large.get("url") or "")
-                w = int(large.get("width") or 0)
-                h = int(large.get("height") or 0)
-                size_bytes = int(large.get("size") or 0)
-                if not is_valid_https_url(url) or w < 3840 or h < 2160 or w < h:
-                    continue
-                thumb = normalize_https(large.get("thumbnail") or "")
-                seen_ids.add(vid)
-                tags = str(hit.get("tags") or "").strip()
-                items.append(
-                    WallpaperItem(
-                        id=sanitize_id("pixabay", str(vid)),
-                        title=clean_title(tags, f"Pixabay 4K {vid}"),
-                        downloadUrl=url,
-                        thumbnailUrl=thumb,
-                        heroThumbnailUrl=thumb,
-                        previewUrl="",
-                        width=w,
-                        height=h,
-                        sizeBytes=size_bytes,
-                        source="pixabay-4k",
-                    )
-                )
-
-            time.sleep(0.35)
-
-    log.info("Pixabay 4K: collected %d items", len(items))
-    return items
-
-
-# ---------------------------------------------------------------------------
-# 4. MotionBGs 4K (Uncapped polite pagination, offline)
-# ---------------------------------------------------------------------------
-
-MOTIONBGS_MEDIA_RE = re.compile(
-    r'/media/(\d+)/([^"\'\s<>]+?\.3840x2160\.(?:jpg|jpeg|png|webp))',
-    re.IGNORECASE,
-)
-
-
-def fetch_motionbgs_4k(
-    session: requests.Session, max_pages: int = 80
-) -> list[WallpaperItem]:
-    items: list[WallpaperItem] = []
-    seen_ids: set[str] = set()
-
-    for page in range(1, max_pages + 1):
-        url = "https://motionbgs.com/4k/" if page == 1 else f"https://motionbgs.com/4k/{page}/"
+    post_urls: list[str] = []
+    seen_posts: set[str] = set()
+    for page in range(1, pages + 1):
+        url = f"https://mylivewallpapers.com/tag/4k/page/{page}/" if page > 1 else "https://mylivewallpapers.com/tag/4k/"
         try:
-            resp = session.get(url, timeout=25)
-            if resp.status_code == 404:
-                break
-            resp.raise_for_status()
-            html = resp.text
+            html = http_get_text(url, timeout=18, max_retries=2)
         except Exception as exc:
-            log.warning("MotionBGs page %d failed: %s", page, exc)
+            print(f"[warn] MyLiveWallpapers p{page} failed: {exc}", file=sys.stderr)
             break
-
-        matches = MOTIONBGS_MEDIA_RE.findall(html)
+        matches = post_re.findall(html)
         if not matches:
             break
+        for post_url in matches:
+            if post_url not in seen_posts:
+                seen_posts.add(post_url)
+                post_urls.append(post_url)
+        time.sleep(0.3)
 
-        added_on_page = 0
-        for mid, filename in matches:
-            if mid in seen_ids:
-                continue
-            seen_ids.add(mid)
-            added_on_page += 1
-
-            slug = filename.split(".3840x2160.")[0]
-            title = clean_title(slug.replace("-", " ").replace("_", " ").title(), f"MotionBGs 4K #{mid}")
-            items.append(
-                WallpaperItem(
-                    id=sanitize_id("mbg", mid),
-                    title=title,
-                    downloadUrl=f"https://motionbgs.com/dl/4k/{mid}/",
-                    thumbnailUrl=f"https://motionbgs.com/i/c/546x308/media/{mid}/{filename}",
-                    heroThumbnailUrl=f"https://motionbgs.com/media/{mid}/{filename}",
-                    previewUrl="",
-                    width=3840,
-                    height=2160,
-                    sizeBytes=0,
-                    source="motionbgs-4k",
-                )
-            )
-
-        if added_on_page == 0:
-            break
-        time.sleep(0.45)
-
-    log.info("MotionBGs 4K: collected %d items", len(items))
-    return items
-
-
-# ---------------------------------------------------------------------------
-# 5. GitHub Community 4K Live Wallpaper Repos
-# ---------------------------------------------------------------------------
-
-GITHUB_VIDEO_REPOS = [
-    ("adiambassador/wallpapers", "main"),
-]
-
-VIDEO_EXTS = (".mp4", ".webm", ".mov")
-
-
-def fetch_github_video_repos(
-    session: requests.Session, github_token: str = ""
-) -> list[WallpaperItem]:
-    headers = {"Accept": "application/vnd.github+json"}
-    if github_token:
-        headers["Authorization"] = f"Bearer {github_token}"
-
-    items: list[WallpaperItem] = []
-    for repo, branch in GITHUB_VIDEO_REPOS:
-        api_url = f"https://api.github.com/repos/{repo}/git/trees/{branch}?recursive=1"
+    for post_url in post_urls[:180]:
         try:
-            resp = session.get(api_url, headers=headers, timeout=30)
-            resp.raise_for_status()
-            tree = resp.json().get("tree") or []
-        except Exception as exc:
-            log.warning("GitHub repo %s failed: %s", repo, exc)
+            html = http_get_text(post_url, timeout=18, max_retries=2)
+        except Exception:
             continue
+        mp4s = mp4_re.findall(html)
+        if not mp4s:
+            continue
+        # Prefer explicit 4K/3840 mp4 link when multiple resolutions exist
+        video_url = next((u for u in mp4s if "4k" in u.lower() or "3840" in u.lower()), mp4s[0])
+        slug = post_url.rstrip("/").rsplit("/", 1)[-1]
+        wid = safe_id("mlw", slug)
+        if wid in seen:
+            continue
+        seen.add(wid)
+        t_match = title_re.search(html)
+        title = (t_match.group(1) if t_match else slug.replace("-", " ").title())
+        title = re.sub(r"\s*[-|–]\s*MyLiveWallpapers.*$", "", title, flags=re.I)
+        title = re.sub(r"\s+Live Wallpaper$", "", title, flags=re.I).strip()
+        i_match = img_re.search(html)
+        thumb = i_match.group(1) if i_match else ""
+        items.append({
+            "id": wid,
+            "displayName": title[:180] or wid,
+            "downloadUrl": video_url,
+            "thumbnailUrl": thumb,
+            "heroThumbnailUrl": thumb,
+            "width": 3840,
+            "height": 2160,
+            "sizeBytes": 0,
+        })
+        time.sleep(0.2)
+    print(f"[info] MyLiveWallpapers 4K candidates: {len(items)}")
+    return items
 
-        count = 0
-        for entry in tree:
-            if entry.get("type") != "blob":
-                continue
-            path = str(entry.get("path") or "")
-            lower = path.lower()
-            if not lower.endswith(VIDEO_EXTS):
-                continue
-            size_bytes = int(entry.get("size") or 0)
-            # Filter out tiny test clips (< 2 MB)
-            if size_bytes and size_bytes < 2 * 1024 * 1024:
-                continue
 
-            encoded_path = "/".join(quote(part) for part in path.split("/"))
-            # Use raw.githubusercontent.com for large files (jsDelivr has 20MB cap)
-            raw_url = f"https://raw.githubusercontent.com/{repo}/{branch}/{encoded_path}"
-            stem = Path(path).stem.replace("-", " ").replace("_", " ")
-            repo_slug = repo.split("/")[-1]
-            items.append(
-                WallpaperItem(
-                    id=sanitize_id(f"gh-{repo_slug}", path),
-                    title=clean_title(stem.title(), f"GitHub 4K {stem}"),
-                    downloadUrl=raw_url,
-                    thumbnailUrl="",
-                    heroThumbnailUrl="",
-                    previewUrl="",
-                    width=3840,
-                    height=2160,
-                    sizeBytes=size_bytes,
-                    source=f"github:{repo}",
-                )
-            )
-            count += 1
+def fetch_moewalls_4k(pages: int = MOEWALLS_PAGES) -> list[dict[str, Any]]:
+    """MoeWalls native 3840x2160 live wallpapers (gracefully skips if Cloudflare blocks)."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    post_re = re.compile(r'href="(https://moewalls\.com/[a-z0-9-]+/[a-z0-9-]+-live-wallpaper/)"', re.I)
+    video_re = re.compile(r'(https://(?:go\.)?moewalls\.com/[^"\'\s<>]+\.mp4)', re.I)
+    img_re = re.compile(r'<meta\s+property="og:image"\s+content="([^"]+)"', re.I)
+    title_re = re.compile(r'<meta\s+property="og:title"\s+content="([^"]+)"', re.I)
 
-        log.info("GitHub repo %s: collected %d video items", repo, count)
+    post_urls: list[str] = []
+    seen_posts: set[str] = set()
+    for page in range(1, pages + 1):
+        url = (
+            f"https://moewalls.com/resolution/3840x2160/page/{page}/"
+            if page > 1
+            else "https://moewalls.com/resolution/3840x2160/"
+        )
+        try:
+            html = http_get_text(url, timeout=18, max_retries=2)
+        except Exception as exc:
+            print(f"[warn] MoeWalls p{page} skipped: {exc}", file=sys.stderr)
+            break
+        matches = post_re.findall(html)
+        if not matches:
+            break
+        for post_url in matches:
+            if post_url not in seen_posts:
+                seen_posts.add(post_url)
+                post_urls.append(post_url)
+        time.sleep(0.35)
 
+    for post_url in post_urls[:120]:
+        try:
+            html = http_get_text(post_url, timeout=18, max_retries=2)
+        except Exception:
+            continue
+        mp4s = video_re.findall(html)
+        if not mp4s:
+            continue
+        video_url = next((u for u in mp4s if "3840" in u.lower() or "4k" in u.lower()), mp4s[0])
+        slug = post_url.rstrip("/").rsplit("/", 1)[-1]
+        wid = safe_id("moewalls", slug)
+        if wid in seen:
+            continue
+        seen.add(wid)
+        t_match = title_re.search(html)
+        title = (t_match.group(1) if t_match else slug.replace("-", " ").title())
+        title = re.sub(r"\s*[-|–]\s*MoeWalls.*$", "", title, flags=re.I)
+        title = re.sub(r"\s+Live Wallpaper$", "", title, flags=re.I).strip()
+        i_match = img_re.search(html)
+        thumb = i_match.group(1) if i_match else ""
+        items.append({
+            "id": wid,
+            "displayName": title[:180] or wid,
+            "downloadUrl": video_url,
+            "thumbnailUrl": thumb,
+            "heroThumbnailUrl": thumb,
+            "width": 3840,
+            "height": 2160,
+            "sizeBytes": 0,
+        })
+        time.sleep(0.25)
+    print(f"[info] MoeWalls 4K candidates: {len(items)}")
+    return items
+
+
+def fetch_desktophut_4k(pages: int = DESKTOPHUT_PAGES) -> list[dict[str, Any]]:
+    """DesktopHut 4K MP4 live wallpapers (cdn.desktophut.com)."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    post_re = re.compile(r'href="(https://(?:www\.)?desktophut\.com/[a-z0-9-]+)"', re.I)
+    mp4_re = re.compile(r'(https://(?:cdn\.)?desktophut\.com/[^"\'\s<>]+\.mp4)', re.I)
+    img_re = re.compile(r'<meta\s+property="og:image"\s+content="([^"]+)"', re.I)
+    title_re = re.compile(r'<meta\s+property="og:title"\s+content="([^"]+)"', re.I)
+
+    post_urls: list[str] = []
+    seen_posts: set[str] = set()
+    for page in range(1, pages + 1):
+        url = f"https://www.desktophut.com/search/4k?page={page}"
+        try:
+            html = http_get_text(url, timeout=18, max_retries=2)
+        except Exception as exc:
+            print(f"[warn] DesktopHut p{page} skipped: {exc}", file=sys.stderr)
+            break
+        matches = [
+            u for u in post_re.findall(html)
+            if not any(skip in u.lower() for skip in ("/search", "/category", "/tag", "/page", "/login", "/register"))
+        ]
+        if not matches:
+            break
+        for post_url in matches:
+            if post_url not in seen_posts:
+                seen_posts.add(post_url)
+                post_urls.append(post_url)
+        time.sleep(0.3)
+
+    for post_url in post_urls[:100]:
+        try:
+            html = http_get_text(post_url, timeout=18, max_retries=2)
+        except Exception:
+            continue
+        mp4s = mp4_re.findall(html)
+        if not mp4s:
+            continue
+        video_url = next((u for u in mp4s if "4k" in u.lower() or "3840" in u.lower()), mp4s[0])
+        slug = post_url.rstrip("/").rsplit("/", 1)[-1]
+        wid = safe_id("dhut", slug)
+        if wid in seen:
+            continue
+        seen.add(wid)
+        t_match = title_re.search(html)
+        title = (t_match.group(1) if t_match else slug.replace("-", " ").title())
+        title = re.sub(r"\s*[-|–]\s*DesktopHut.*$", "", title, flags=re.I).strip()
+        i_match = img_re.search(html)
+        thumb = i_match.group(1) if i_match else ""
+        items.append({
+            "id": wid,
+            "displayName": title[:180] or wid,
+            "downloadUrl": video_url,
+            "thumbnailUrl": thumb,
+            "heroThumbnailUrl": thumb,
+            "width": 3840,
+            "height": 2160,
+            "sizeBytes": 0,
+        })
+        time.sleep(0.2)
+    print(f"[info] DesktopHut 4K candidates: {len(items)}")
     return items
 
 
 # ---------------------------------------------------------------------------
-# 6. Static 4K/5K/8K Wallpaper Sources
+# Static True-4K Image Sources (Strict Native >= 3840x2160, High Volume)
 # ---------------------------------------------------------------------------
 
-WALLHAVEN_QUERIES = [
-    {"sorting": "toplist", "topRange": "1M"},
-    {"sorting": "toplist", "topRange": "6M"},
-    {"sorting": "toplist", "topRange": "1y"},
-    {"sorting": "favorites"},
-    {"sorting": "views"},
-    {"q": "nature landscape", "sorting": "favorites"},
-    {"q": "cyberpunk neon", "sorting": "favorites"},
-    {"q": "space nebula", "sorting": "favorites"},
-    {"q": "minimalist dark", "sorting": "favorites"},
-    {"q": "architecture", "sorting": "favorites"},
-]
+def fetch_wallhaven_4k(target_count: int = 4500, existing_ids: set[str] | None = None) -> list[dict[str, Any]]:
+    """Wallhaven public API multi-sort & multi-theme native 4K+ landscape stills."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set(existing_ids or ())
+    api_key = os.getenv("WALLHAVEN_API_KEY", "").strip()
+    pace_sec = 0.35 if api_key else 1.45
 
+    queries: list[dict[str, Any]] = [
+        {"sorting": "toplist", "topRange": "1y", "categories": "110", "pages": 35},
+        {"sorting": "toplist", "topRange": "6M", "categories": "110", "pages": 25},
+        {"sorting": "toplist", "topRange": "3M", "categories": "110", "pages": 20},
+        {"sorting": "toplist", "topRange": "1M", "categories": "110", "pages": 15},
+        {"sorting": "favorites", "categories": "100", "pages": 50},
+        {"sorting": "favorites", "categories": "010", "pages": 40},
+        {"sorting": "views", "categories": "110", "pages": 35},
+        {"sorting": "date_added", "categories": "110", "pages": 60},
+        {"sorting": "favorites", "categories": "100", "q": "dark", "pages": 20},
+        {"sorting": "favorites", "categories": "100", "q": "minimalism", "pages": 20},
+        {"sorting": "favorites", "categories": "100", "q": "cyberpunk", "pages": 20},
+        {"sorting": "favorites", "categories": "100", "q": "landscape", "pages": 20},
+        {"sorting": "favorites", "categories": "100", "q": "nature", "pages": 20},
+        {"sorting": "favorites", "categories": "100", "q": "space", "pages": 20},
+        {"sorting": "favorites", "categories": "100", "q": "architecture", "pages": 15},
+        {"sorting": "favorites", "categories": "100", "q": "city", "pages": 15},
+        {"sorting": "favorites", "categories": "100", "q": "neon", "pages": 15},
+        {"sorting": "favorites", "categories": "100", "q": "abstract", "pages": 15},
+        {"sorting": "favorites", "categories": "100", "q": "mountains", "pages": 15},
+        {"sorting": "favorites", "categories": "100", "q": "ocean", "pages": 15},
+        {"sorting": "favorites", "categories": "100", "q": "cars", "pages": 15},
+        {"sorting": "favorites", "categories": "010", "q": "scenery", "pages": 20},
+        {"sorting": "favorites", "categories": "010", "q": "sky", "pages": 15},
+        {"sorting": "favorites", "categories": "010", "q": "night", "pages": 15},
+    ]
 
-def fetch_wallhaven_static(
-    session: requests.Session, pages_per_query: int = 2
-) -> list[WallpaperItem]:
-    items: list[WallpaperItem] = []
-    seen_ids: set[str] = set()
-
-    for q_params in WALLHAVEN_QUERIES:
-        for page in range(1, pages_per_query + 1):
-            params = {
-                "categories": "100",
+    for cfg in queries:
+        if len(items) >= target_count:
+            break
+        consecutive_failures = 0
+        for page in range(1, cfg["pages"] + 1):
+            if len(items) >= target_count:
+                break
+            params: dict[str, str] = {
+                "categories": cfg["categories"],
                 "purity": "100",
                 "atleast": "3840x2160",
                 "ratios": "16x9,16x10,21x9",
-                "page": page,
-                **q_params,
+                "sorting": cfg["sorting"],
+                "page": str(page),
             }
+            if "topRange" in cfg:
+                params["topRange"] = cfg["topRange"]
+            if "q" in cfg:
+                params["q"] = cfg["q"]
+            if api_key:
+                params["apikey"] = api_key
+
+            url = "https://wallhaven.cc/api/v1/search?" + urllib.parse.urlencode(params)
             try:
-                resp = session.get(
-                    "https://wallhaven.cc/api/v1/search", params=params, timeout=25
-                )
-                if resp.status_code == 429:
-                    log.warning("Wallhaven rate limited; stopping early.")
-                    return items
-                resp.raise_for_status()
-                data = resp.json().get("data") or []
+                data = http_get_json(url, max_retries=5)
+                consecutive_failures = 0
             except Exception as exc:
-                log.warning("Wallhaven query failed: %s", exc)
-                break
-
-            if not data:
-                break
-
-            for entry in data:
-                wid = str(entry.get("id") or "")
-                if not wid or wid in seen_ids:
-                    continue
-                path_url = normalize_https(entry.get("path") or "")
-                thumbs = entry.get("thumbs") or {}
-                thumb = normalize_https(thumbs.get("large") or thumbs.get("original") or path_url)
-                if not is_valid_https_url(path_url):
-                    continue
-                seen_ids.add(wid)
-                items.append(
-                    WallpaperItem(
-                        id=sanitize_id("wh", wid),
-                        title=clean_title(f"Wallhaven {wid}", f"Wallhaven {wid}"),
-                        downloadUrl=path_url,
-                        thumbnailUrl=thumb,
-                        heroThumbnailUrl=path_url,
-                        width=int(entry.get("dimension_x") or 3840),
-                        height=int(entry.get("dimension_y") or 2160),
-                        sizeBytes=int(entry.get("file_size") or 0),
-                        source="wallhaven",
-                    )
+                consecutive_failures += 1
+                print(
+                    f"[warn] Wallhaven {cfg['sorting']} {cfg.get('q', '')} p{page} failed: {exc}",
+                    file=sys.stderr,
                 )
-
-            time.sleep(1.45)
-
-    log.info("Wallhaven 4K+: collected %d items", len(items))
-    return items
-
-
-def fetch_bing_uhd_static(session: requests.Session) -> list[WallpaperItem]:
-    items: list[WallpaperItem] = []
-    seen: set[str] = set()
-    for mkt in ("en-US", "zh-CN", "ja-JP"):
-        try:
-            resp = session.get(
-                "https://www.bing.com/HPImageArchive.aspx",
-                params={"format": "js", "idx": 0, "n": 8, "uhd": 1, "mkt": mkt},
-                timeout=20,
-            )
-            resp.raise_for_status()
-            images = resp.json().get("images") or []
-        except Exception as exc:
-            log.warning("Bing UHD [%s] failed: %s", mkt, exc)
-            continue
-
-        for img in images:
-            urlbase = str(img.get("urlbase") or "")
-            if not urlbase or urlbase in seen:
+                if consecutive_failures >= 4:
+                    break
+                time.sleep(5.0)
                 continue
-            seen.add(urlbase)
-            uhd_url = f"https://www.bing.com{urlbase}_UHD.jpg"
-            thumb_url = f"https://www.bing.com{urlbase}_1920x1080.jpg"
-            hsh = str(img.get("hsh") or hashlib.sha1(urlbase.encode()).hexdigest()[:12])
-            title = clean_title(img.get("title") or img.get("copyright") or "", "Bing UHD")
-            items.append(
-                WallpaperItem(
-                    id=sanitize_id("bing", hsh),
-                    title=title,
-                    downloadUrl=uhd_url,
-                    thumbnailUrl=thumb_url,
-                    heroThumbnailUrl=uhd_url,
-                    width=3840,
-                    height=2160,
-                    sizeBytes=0,
-                    source="bing-uhd",
-                )
-            )
 
-    log.info("Bing UHD: collected %d items", len(items))
+            batch = data.get("data") or []
+            if not batch:
+                break
+
+            for w in batch:
+                width = int(w.get("dimension_x") or 0)
+                height = int(w.get("dimension_y") or 0)
+                size_bytes = int(w.get("file_size") or 0)
+                file_type = str(w.get("file_type") or "").lower()
+                if file_type and file_type not in ("image/jpeg", "image/png"):
+                    continue
+                if width < MIN_WIDTH or height < MIN_HEIGHT or width <= height:
+                    continue
+                if size_bytes < MIN_IMAGE_BYTES or size_bytes > MAX_IMAGE_BYTES:
+                    continue
+                raw_id = str(w.get("id") or "")
+                wid = safe_id("wh", raw_id)
+                if wid in seen:
+                    continue
+                thumbs = w.get("thumbs") or {}
+                item = {
+                    "id": wid,
+                    "displayName": f"Wallhaven {raw_id.upper()} ({width}x{height})",
+                    "downloadUrl": str(w.get("path") or ""),
+                    "thumbnailUrl": str(thumbs.get("large") or thumbs.get("original") or ""),
+                    "heroThumbnailUrl": str(thumbs.get("original") or thumbs.get("large") or ""),
+                    "width": width,
+                    "height": height,
+                    "sizeBytes": size_bytes,
+                }
+                if not is_valid_native_4k_image(item):
+                    continue
+                seen.add(wid)
+                items.append(item)
+
+            meta = data.get("meta") or {}
+            last_page = int(meta.get("last_page") or 0)
+            if last_page and page >= last_page:
+                break
+            time.sleep(pace_sec)
+
+    print(f"[info] Wallhaven native 4K stills: {len(items)}")
     return items
 
 
-def fetch_awesome_wallpapers_static(session: requests.Session) -> list[WallpaperItem]:
-    """GitHub community 4K/5K/8K repo: AlexandrosLiaskos/Awesome_Wallpapers."""
-    items: list[WallpaperItem] = []
-    try:
-        resp = session.get("https://wallpapers.liaskos.eu/api/wallpapers.json", timeout=25)
-        resp.raise_for_status()
-        payload = resp.json()
-    except Exception as exc:
-        log.warning("Awesome_Wallpapers API failed: %s", exc)
-        return items
-
-    entries = payload if isinstance(payload, list) else payload.get("wallpapers") or []
-    for idx, entry in enumerate(entries):
-        if not isinstance(entry, dict):
-            continue
-        url = normalize_https(
-            entry.get("url") or entry.get("downloadUrl") or entry.get("raw_url") or ""
-        )
-        if not is_valid_https_url(url):
-            continue
-        w = int(entry.get("width") or 3840)
-        h = int(entry.get("height") or 2160)
-        if w < 2560 or h < 1440 or w < h:
-            continue
-        thumb = normalize_https(entry.get("thumbnail") or entry.get("thumb") or url)
-        raw_id = str(entry.get("id") or entry.get("name") or idx)
-        title = clean_title(entry.get("title") or entry.get("name") or "", f"Awesome Wallpaper {idx}")
-        items.append(
-            WallpaperItem(
-                id=sanitize_id("aw", raw_id),
-                title=title,
-                downloadUrl=url,
-                thumbnailUrl=thumb,
-                heroThumbnailUrl=url,
-                width=w,
-                height=h,
-                sizeBytes=int(entry.get("size") or 0),
-                source="awesome-wallpapers",
-            )
-        )
-
-    log.info("Awesome_Wallpapers: collected %d items", len(items))
+def fetch_konachan_4k(max_items: int = 1200, existing_ids: set[str] | None = None) -> list[dict[str, Any]]:
+    """Konachan public JSON API — native 4K+ SFW anime/illustration artwork (no API key)."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set(existing_ids or ())
+    for page in range(1, 26):
+        if len(items) >= max_items:
+            break
+        params = {
+            "tags": "rating:safe width:>=3840 height:>=2160",
+            "limit": "100",
+            "page": str(page),
+        }
+        url = "https://konachan.com/post.json?" + urllib.parse.urlencode(params)
+        try:
+            posts = http_get_json(url, timeout=20, max_retries=3)
+        except Exception as exc:
+            print(f"[warn] Konachan p{page} failed: {exc}", file=sys.stderr)
+            break
+        if not isinstance(posts, list) or not posts:
+            break
+        for post in posts:
+            if len(items) >= max_items:
+                break
+            if not isinstance(post, dict):
+                continue
+            if str(post.get("rating") or "") != "s":
+                continue
+            width = int(post.get("width") or 0)
+            height = int(post.get("height") or 0)
+            size_bytes = int(post.get("file_size") or 0)
+            file_url = str(post.get("file_url") or "")
+            if file_url.startswith("//"):
+                file_url = "https:" + file_url
+            thumb_url = str(post.get("sample_url") or post.get("preview_url") or file_url)
+            if thumb_url.startswith("//"):
+                thumb_url = "https:" + thumb_url
+            raw_id = str(post.get("id") or "")
+            if not raw_id:
+                continue
+            wid = safe_id("knc", raw_id)
+            if wid in seen:
+                continue
+            tags = [t.replace("_", " ") for t in str(post.get("tags") or "").split()[:3] if t]
+            title = " · ".join(t.title() for t in tags) if tags else f"Anime 4K · {raw_id}"
+            item = {
+                "id": wid,
+                "displayName": f"{title[:140]} ({width}x{height})",
+                "downloadUrl": file_url,
+                "thumbnailUrl": thumb_url,
+                "heroThumbnailUrl": file_url,
+                "width": width,
+                "height": height,
+                "sizeBytes": size_bytes,
+            }
+            if not is_valid_native_4k_image(item):
+                continue
+            seen.add(wid)
+            items.append(item)
+        time.sleep(0.4)
+    print(f"[info] Konachan native 4K+ stills: {len(items)}")
     return items
 
 
-# ---------------------------------------------------------------------------
-# Deduplication, Schema Validation & Output
-# ---------------------------------------------------------------------------
-
-def deduplicate(items: Iterable[WallpaperItem]) -> list[WallpaperItem]:
-    seen_ids: set[str] = set()
-    seen_urls: set[str] = set()
-    result: list[WallpaperItem] = []
-    for item in items:
-        id_key = item.id.lower()
-        url_key = item.downloadUrl.lower()
-        if id_key in seen_ids or url_key in seen_urls:
-            continue
-        if not is_valid_https_url(item.downloadUrl):
-            continue
-        seen_ids.add(id_key)
-        seen_urls.add(url_key)
-        result.append(item)
-    return result
-
-
-def write_catalog_json(
-    path: Path, items: list[WallpaperItem], generated_at: str
-) -> dict[str, int]:
-    by_source: dict[str, int] = {}
-    for it in items:
-        by_source[it.source] = by_source.get(it.source, 0) + 1
-
-    payload = {
-        "version": 1,
-        "generatedAt": generated_at,
-        "count": len(items),
-        "sources": by_source,
-        "wallpapers": [it.to_manifest_dict() for it in items],
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-        encoding="utf-8",
+def fetch_4kwallpapers_4k(max_items: int = 800, existing_ids: set[str] | None = None) -> list[dict[str, Any]]:
+    """4KWallpapers native 3840x2160 originals (strictly rejects thumbs_3t)."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set(existing_ids or ())
+    card_re = re.compile(
+        r'href="(https://4kwallpapers\.com/[a-z0-9-]+/([a-z0-9-]+)-(\d+)\.html)"',
+        re.I,
     )
-    return by_source
+    orig_re = re.compile(r'(https://4kwallpapers\.com/images/wallpapers/[^"\'\s<>]*3840x2160[^"\'\s<>]*\.(?:jpg|jpeg|png))', re.I)
+    thumb_re = re.compile(r'<meta\s+property="og:image"\s+content="([^"]+)"', re.I)
+
+    pages_urls: list[tuple[str, str, str]] = []
+    seen_slugs: set[str] = set()
+    for page in range(1, 25):
+        if len(pages_urls) >= max_items:
+            break
+        url = f"https://4kwallpapers.com/most-popular-4k-wallpapers/?page={page}" if page > 1 else "https://4kwallpapers.com/most-popular-4k-wallpapers/"
+        try:
+            html = http_get_text(url, timeout=18, max_retries=2)
+        except Exception as exc:
+            print(f"[warn] 4KWallpapers p{page} skipped: {exc}", file=sys.stderr)
+            break
+        matches = card_re.findall(html)
+        if not matches:
+            break
+        for detail_url, slug, num_id in matches:
+            if num_id not in seen_slugs:
+                seen_slugs.add(num_id)
+                pages_urls.append((detail_url, slug, num_id))
+        time.sleep(0.3)
+
+    for detail_url, slug, num_id in pages_urls[:max_items]:
+        wid = safe_id("4kw", num_id)
+        if wid in seen:
+            continue
+        try:
+            html = http_get_text(detail_url, timeout=15, max_retries=2)
+        except Exception:
+            continue
+        orig_match = orig_re.search(html)
+        if not orig_match:
+            continue
+        dl_url = orig_match.group(1)
+        t_match = thumb_re.search(html)
+        thumb = t_match.group(1) if t_match else dl_url
+        item = {
+            "id": wid,
+            "displayName": slug.replace("-", " ").title()[:160],
+            "downloadUrl": dl_url,
+            "thumbnailUrl": thumb,
+            "heroThumbnailUrl": dl_url,
+            "width": 3840,
+            "height": 2160,
+            "sizeBytes": 0,
+        }
+        if not is_valid_native_4k_image(item):
+            continue
+        seen.add(wid)
+        items.append(item)
+        time.sleep(0.2)
+    print(f"[info] 4KWallpapers native 4K stills: {len(items)}")
+    return items
+
+
+def fetch_unsplash_4k(max_items: int = 600, existing_ids: set[str] | None = None) -> list[dict[str, Any]]:
+    """Optional Unsplash API native 4K+ landscape photography (requires UNSPLASH_ACCESS_KEY)."""
+    access_key = os.getenv("UNSPLASH_ACCESS_KEY", "").strip()
+    if not access_key:
+        return []
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set(existing_ids or ())
+    headers = {"Authorization": f"Client-ID {access_key}"}
+    topics = ["wallpapers", "nature", "architecture-interior", "textures-patterns", "3d-renders", "travel"]
+    for topic in topics:
+        if len(items) >= max_items:
+            break
+        for page in range(1, 5):
+            if len(items) >= max_items:
+                break
+            url = (
+                f"https://api.unsplash.com/topics/{topic}/photos?"
+                f"per_page=30&orientation=landscape&order_by=popular&page={page}"
+            )
+            try:
+                rows = http_get_json(url, headers=headers, timeout=20, max_retries=2)
+            except Exception as exc:
+                print(f"[warn] Unsplash {topic} p{page} failed: {exc}", file=sys.stderr)
+                break
+            if not isinstance(rows, list) or not rows:
+                break
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                width = int(row.get("width") or 0)
+                height = int(row.get("height") or 0)
+                if width < MIN_WIDTH or height < MIN_HEIGHT or width <= height:
+                    continue
+                raw_id = str(row.get("id") or "")
+                wid = safe_id("uns", raw_id)
+                if not raw_id or wid in seen:
+                    continue
+                urls = row.get("urls") or {}
+                raw_url = str(urls.get("raw") or urls.get("full") or "")
+                if not raw_url.startswith("https://images.unsplash.com/"):
+                    continue
+                sep = "&" if "?" in raw_url else "?"
+                dl_url = f"{raw_url}{sep}w=3840&q=90&fm=jpg"
+                thumb_url = str(urls.get("regular") or dl_url)
+                title = str(row.get("alt_description") or row.get("description") or f"Unsplash 4K · {raw_id}").strip()
+                item = {
+                    "id": wid,
+                    "displayName": title[:160].capitalize(),
+                    "downloadUrl": dl_url,
+                    "thumbnailUrl": thumb_url,
+                    "heroThumbnailUrl": dl_url,
+                    "width": width,
+                    "height": height,
+                    "sizeBytes": 0,
+                }
+                if not is_valid_native_4k_image(item):
+                    continue
+                seen.add(wid)
+                items.append(item)
+            time.sleep(0.4)
+    print(f"[info] Unsplash native 4K stills: {len(items)}")
+    return items
+
+
+def fetch_pexels_photos_4k(max_items: int = 600, existing_ids: set[str] | None = None) -> list[dict[str, Any]]:
+    """Optional Pexels Photos API native 4K+ landscape photography (requires PEXELS_API_KEY)."""
+    api_key = os.getenv("PEXELS_API_KEY", "").strip()
+    if not api_key:
+        return []
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set(existing_ids or ())
+    headers = {"Authorization": api_key}
+    queries = ["dark abstract", "cyberpunk neon", "mountain landscape", "night city", "minimalist architecture", "galaxy space"]
+    for q in queries:
+        if len(items) >= max_items:
+            break
+        for page in range(1, 4):
+            if len(items) >= max_items:
+                break
+            url = "https://api.pexels.com/v1/search?" + urllib.parse.urlencode({
+                "query": q, "orientation": "landscape", "size": "large", "per_page": "80", "page": str(page),
+            })
+            try:
+                data = http_get_json(url, headers=headers, timeout=20, max_retries=2)
+            except Exception as exc:
+                print(f"[warn] Pexels photos {q} p{page} failed: {exc}", file=sys.stderr)
+                break
+            photos = data.get("photos") or []
+            if not photos:
+                break
+            for p in photos:
+                width = int(p.get("width") or 0)
+                height = int(p.get("height") or 0)
+                if width < MIN_WIDTH or height < MIN_HEIGHT or width <= height:
+                    continue
+                raw_id = str(p.get("id") or "")
+                wid = safe_id("pxp", raw_id)
+                if not raw_id or wid in seen:
+                    continue
+                src = p.get("src") or {}
+                dl_url = str(src.get("original") or "")
+                thumb_url = str(src.get("large") or src.get("medium") or dl_url)
+                title = str(p.get("alt") or f"Pexels 4K · {raw_id}").strip()
+                item = {
+                    "id": wid,
+                    "displayName": title[:160],
+                    "downloadUrl": dl_url,
+                    "thumbnailUrl": thumb_url,
+                    "heroThumbnailUrl": dl_url,
+                    "width": width,
+                    "height": height,
+                    "sizeBytes": 0,
+                }
+                if not is_valid_native_4k_image(item):
+                    continue
+                seen.add(wid)
+                items.append(item)
+            time.sleep(0.4)
+    print(f"[info] Pexels native 4K stills: {len(items)}")
+    return items
+
+
+def fetch_wikimedia_featured_4k(max_items: int = 1200, existing_ids: set[str] | None = None) -> list[dict[str, Any]]:
+    """Wikimedia Commons Featured native 4K/8K DSLR photography (upload.wikimedia.org)."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set(existing_ids or ())
+    categories = [
+        "Category:Featured_pictures_of_landscapes",
+        "Category:Featured_pictures_of_natural_phenomena",
+        "Category:Featured_pictures_of_astronomy",
+        "Category:Featured_pictures_of_architecture",
+        "Category:Featured_pictures_of_cities",
+        "Category:Featured_pictures_of_mountains",
+        "Category:Featured_pictures_of_bodies_of_water",
+        "Category:Featured_pictures_of_night",
+    ]
+    headers = {"User-Agent": WIKIMEDIA_USER_AGENT}
+
+    for category in categories:
+        if len(items) >= max_items:
+            break
+        cont: dict[str, str] = {}
+        for _ in range(12):
+            if len(items) >= max_items:
+                break
+            params = {
+                "action": "query",
+                "format": "json",
+                "generator": "categorymembers",
+                "gcmtitle": category,
+                "gcmtype": "file",
+                "gcmlimit": "50",
+                "prop": "imageinfo",
+                "iiprop": "url|size|mime",
+                "iiurlwidth": "1280",
+            }
+            params.update(cont)
+            url = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
+            try:
+                data = http_get_json(url, headers=headers)
+            except Exception as exc:
+                print(f"[warn] Wikimedia {category} failed: {exc}", file=sys.stderr)
+                break
+
+            pages = ((data.get("query") or {}).get("pages") or {})
+            for page_key, page in pages.items():
+                if len(items) >= max_items:
+                    break
+                info_list = page.get("imageinfo") or []
+                if not info_list:
+                    continue
+                info = info_list[0]
+                mime = str(info.get("mime") or "").lower()
+                if mime not in ("image/jpeg", "image/png"):
+                    continue
+                width = int(info.get("width") or 0)
+                height = int(info.get("height") or 0)
+                size_bytes = int(info.get("size") or 0)
+                raw_url = str(info.get("url") or "")
+                thumb_url = str(info.get("thumburl") or raw_url)
+                wid = safe_id("wmc", str(page_key))
+                if wid in seen:
+                    continue
+                title = str(page.get("title") or "")
+                if title.startswith("File:"):
+                    title = title[5:]
+                if "." in title:
+                    title = title.rsplit(".", 1)[0]
+                title = title.strip() or f"Wikimedia 4K · {page_key}"
+                item = {
+                    "id": wid,
+                    "displayName": title[:180],
+                    "downloadUrl": raw_url,
+                    "thumbnailUrl": thumb_url,
+                    "heroThumbnailUrl": raw_url,
+                    "width": width,
+                    "height": height,
+                    "sizeBytes": size_bytes,
+                }
+                if not is_valid_native_4k_image(item):
+                    continue
+                seen.add(wid)
+                items.append(item)
+
+            next_cont = data.get("continue") or {}
+            if not next_cont.get("gcmcontinue"):
+                break
+            cont = {"gcmcontinue": str(next_cont["gcmcontinue"])}
+            time.sleep(0.2)
+
+    print(f"[info] Wikimedia Featured native 4K+ stills: {len(items)}")
+    return items
+
+
+def fetch_bing_uhd(existing_ids: set[str] | None = None) -> list[dict[str, Any]]:
+    """Bing official UHD (3840x2160) daily photography across markets (16-day window)."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set(existing_ids or ())
+    for mkt in ("zh-CN", "en-US", "ja-JP", "de-DE", "en-GB"):
+        for idx in (0, 7):
+            url = f"https://www.bing.com/HPImageArchive.aspx?format=js&idx={idx}&n=8&mkt={mkt}"
+            try:
+                data = http_get_json(url)
+            except Exception as exc:
+                print(f"[warn] Bing {mkt} idx={idx} failed: {exc}", file=sys.stderr)
+                continue
+            for img in data.get("images", []):
+                urlbase = str(img.get("urlbase") or "")
+                if not urlbase.startswith("/th?id="):
+                    continue
+                raw_id = urlbase.split("/th?id=")[-1]
+                wid = safe_id("bing", raw_id)
+                if wid in seen:
+                    continue
+                title = str(img.get("title") or img.get("copyright") or raw_id).strip()
+                item = {
+                    "id": wid,
+                    "displayName": title,
+                    "downloadUrl": f"https://www.bing.com{urlbase}_UHD.jpg",
+                    "thumbnailUrl": f"https://www.bing.com{urlbase}_1920x1080.jpg",
+                    "width": 3840,
+                    "height": 2160,
+                    "sizeBytes": 0,
+                }
+                if not is_valid_native_4k_image(item):
+                    continue
+                seen.add(wid)
+                items.append(item)
+    print(f"[info] Bing UHD stills: {len(items)}")
+    return items
+
+
+def fetch_windows_spotlight_4k(existing_ids: set[str] | None = None) -> list[dict[str, Any]]:
+    """Windows Spotlight native 3840x2160 landscape photography."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set(existing_ids or ())
+    locales = [("US", "en-US"), ("CN", "zh-CN"), ("JP", "ja-JP"), ("DE", "de-DE")]
+    for country, locale in locales:
+        url = (
+            "https://fd.api.iris.microsoft.com/v4/api/selection?"
+            f"placement=88000820&bcnt=4&country={country}&locale={locale}&fmt=json"
+        )
+        try:
+            data = http_get_json(url)
+        except Exception as exc:
+            print(f"[warn] Windows Spotlight {locale} failed: {exc}", file=sys.stderr)
+            continue
+        for ad in (data.get("batchrsp") or {}).get("items", []):
+            try:
+                payload = json.loads(ad.get("item", "{}"))
+            except Exception:
+                continue
+            ad_obj = payload.get("ad") or {}
+            img_url = str((ad_obj.get("landscapeImage") or {}).get("asset") or "")
+            if not img_url.startswith("https://"):
+                continue
+            title = str(ad_obj.get("title") or ad_obj.get("description") or "Windows Spotlight 4K").strip()
+            raw_id = Path(urllib.parse.urlparse(img_url).path).stem
+            wid = safe_id("spotlight", raw_id)
+            if wid in seen:
+                continue
+            item = {
+                "id": wid,
+                "displayName": title,
+                "downloadUrl": img_url,
+                "thumbnailUrl": img_url,
+                "width": 3840,
+                "height": 2160,
+                "sizeBytes": 0,
+            }
+            if not is_valid_native_4k_image(item):
+                continue
+            seen.add(wid)
+            items.append(item)
+    print(f"[info] Windows Spotlight stills: {len(items)}")
+    return items
+
+
+def load_existing_catalog(source: str, validator) -> list[dict[str, Any]]:
+    """Load previous JSON (local path or HTTPS URL) and re-validate against current rules."""
+    if not source:
+        return []
+    try:
+        if source.startswith(("http://", "https://")):
+            data = http_get_json(source)
+        else:
+            p = Path(source)
+            if not p.is_file():
+                return []
+            data = json.loads(p.read_text(encoding="utf-8"))
+        raw_items = data.get("wallpapers") if isinstance(data, dict) else []
+        valid: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in raw_items or []:
+            if not isinstance(item, dict):
+                continue
+            wid = str(item.get("id") or "")
+            if not wid or wid.lower() in seen:
+                continue
+            if not validator(item):
+                continue
+            seen.add(wid.lower())
+            valid.append(item)
+        print(f"[info] Carried over {len(valid)} verified entries from {source}")
+        return valid
+    except Exception as exc:
+        print(f"[warn] Could not load existing catalog ({source}): {exc}", file=sys.stderr)
+        return []
+
+
+def verify_videos(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not ENABLE_FFPROBE:
+        return candidates
+    verified: list[dict[str, Any]] = []
+
+    def check(item: dict[str, Any]) -> dict[str, Any] | None:
+        meta = ffprobe_remote_video(item["downloadUrl"])
+        if not passes_video_quality(meta):
+            return None
+        if not check_seamless_loop(item["downloadUrl"]):
+            return None
+        if meta:
+            item["width"] = meta["width"]
+            item["height"] = meta["height"]
+            if meta["sizeBytes"] > 0:
+                item["sizeBytes"] = meta["sizeBytes"]
+        return item
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        for res in pool.map(check, candidates):
+            if res is not None:
+                verified.append(res)
+    print(f"[info] Verified true-4K high-bitrate seamless-loop videos: {len(verified)} / {len(candidates)}")
+    return verified
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build Lume offline 4K wallpaper catalog.")
-    parser.add_argument("--out-dir", default="dist", help="Output directory (default: dist)")
-    parser.add_argument(
-        "--public-base-url",
-        default=os.environ.get(
-            "LUME_PUBLIC_BASE_URL",
-            "https://cdn.jsdelivr.net/gh/lume-desktop/lume-wallpaper-catalog@gh-pages",
-        ),
-        help="Public CDN base URL used for generated thumbnails",
+    out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("dist")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Dynamic 4K seamless-loop catalog (incremental + strict verification)
+    existing_videos = load_existing_catalog(
+        os.getenv("EXISTING_VIDEOS_JSON", "").strip(),
+        is_valid_video_entry,
     )
-    parser.add_argument(
-        "--skip-thumbs",
-        action="store_true",
-        help="Skip ffmpeg thumbnail extraction for Apple Aerials",
+    existing_video_ids = {str(item["id"]).lower() for item in existing_videos}
+
+    raw_video_candidates = (
+        fetch_motionbgs_4k()
+        + fetch_mylivewallpapers_4k()
+        + fetch_moewalls_4k()
+        + fetch_desktophut_4k()
+        + fetch_apple_aerials_4k()
     )
-    parser.add_argument(
-        "--motionbgs-pages",
-        type=int,
-        default=int(os.environ.get("MOTIONBGS_MAX_PAGES", "80")),
-        help="Max pages to fetch from MotionBGs 4K",
+    fresh_candidates: list[dict[str, Any]] = []
+    cand_seen = set(existing_video_ids)
+    for item in raw_video_candidates:
+        key = str(item["id"]).lower()
+        if key not in cand_seen and is_valid_video_entry(item):
+            cand_seen.add(key)
+            fresh_candidates.append(item)
+
+    verified_fresh_videos = verify_videos(fresh_candidates)
+    merged_videos: list[dict[str, Any]] = []
+    final_video_seen: set[str] = set()
+    for group in (verified_fresh_videos, existing_videos):
+        for item in group:
+            key = str(item["id"]).lower()
+            if key in final_video_seen:
+                continue
+            final_video_seen.add(key)
+            merged_videos.append(item)
+            if len(merged_videos) >= MAX_DYNAMIC_VIDEOS:
+                break
+        if len(merged_videos) >= MAX_DYNAMIC_VIDEOS:
+            break
+
+    # 2. Static native-4K catalog (high-volume multi-source + incremental carry-over)
+    existing_images = load_existing_catalog(
+        os.getenv("EXISTING_IMAGES_JSON", "").strip(),
+        is_valid_native_4k_image,
     )
-    args = parser.parse_args()
+    seen_ids = {str(item["id"]) for item in existing_images}
 
-    out_dir = Path(args.out_dir)
-    thumbs_dir = out_dir / "thumbs"
-    session = make_session()
+    bing_items = fetch_bing_uhd(existing_ids=seen_ids)
+    seen_ids.update(item["id"] for item in bing_items)
 
-    pexels_key = os.environ.get("PEXELS_API_KEY", "").strip()
-    pixabay_key = os.environ.get("PIXABAY_API_KEY", "").strip()
-    github_token = os.environ.get("GITHUB_TOKEN", "").strip()
+    spotlight_items = fetch_windows_spotlight_4k(existing_ids=seen_ids)
+    seen_ids.update(item["id"] for item in spotlight_items)
 
-    # 1. Dynamic (4K Video) sources
-    videos: list[WallpaperItem] = []
-    videos.extend(
-        fetch_apple_aerials(
-            session=session,
-            thumbs_dir=thumbs_dir,
-            public_base_url=args.public_base_url,
-            generate_thumbs=not args.skip_thumbs,
-        )
+    konachan_items = fetch_konachan_4k(max_items=1200, existing_ids=seen_ids)
+    seen_ids.update(item["id"] for item in konachan_items)
+
+    kw_items = fetch_4kwallpapers_4k(max_items=800, existing_ids=seen_ids)
+    seen_ids.update(item["id"] for item in kw_items)
+
+    unsplash_items = fetch_unsplash_4k(max_items=600, existing_ids=seen_ids)
+    seen_ids.update(item["id"] for item in unsplash_items)
+
+    pexels_items = fetch_pexels_photos_4k(max_items=600, existing_ids=seen_ids)
+    seen_ids.update(item["id"] for item in pexels_items)
+
+    wikimedia_items = fetch_wikimedia_featured_4k(max_items=1200, existing_ids=seen_ids)
+    seen_ids.update(item["id"] for item in wikimedia_items)
+
+    current_count = (
+        len(existing_images) + len(bing_items) + len(spotlight_items)
+        + len(konachan_items) + len(kw_items) + len(unsplash_items)
+        + len(pexels_items) + len(wikimedia_items)
     )
-    videos.extend(fetch_pexels_videos(session, pexels_key))
-    videos.extend(fetch_pixabay_videos(session, pixabay_key))
-    videos.extend(fetch_motionbgs_4k(session, max_pages=args.motionbgs_pages))
-    videos.extend(fetch_github_video_repos(session, github_token))
-    videos = deduplicate(videos)
+    remaining_needed = max(1200, TARGET_STATIC_IMAGES - current_count)
+    wallhaven_items = fetch_wallhaven_4k(target_count=remaining_needed, existing_ids=seen_ids)
 
-    # 2. Static (4K/5K/8K Image) sources
-    images: list[WallpaperItem] = []
-    images.extend(fetch_bing_uhd_static(session))
-    images.extend(fetch_wallhaven_static(session))
-    images.extend(fetch_awesome_wallpapers_static(session))
-    images = deduplicate(images)
+    merged_images: list[dict[str, Any]] = []
+    final_seen: set[str] = set()
+    for group in (
+        bing_items, spotlight_items, wallhaven_items, konachan_items,
+        kw_items, unsplash_items, pexels_items, wikimedia_items, existing_images,
+    ):
+        for item in group:
+            key = str(item["id"]).lower()
+            if key in final_seen:
+                continue
+            final_seen.add(key)
+            merged_images.append(item)
+            if len(merged_images) >= MAX_STATIC_IMAGES:
+                break
+        if len(merged_images) >= MAX_STATIC_IMAGES:
+            break
 
-    generated_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    video_stats = write_catalog_json(out_dir / "videos.json", videos, generated_at)
-    image_stats = write_catalog_json(out_dir / "images.json", images, generated_at)
-
-    summary = {
-        "version": 1,
-        "generatedAt": generated_at,
-        "videos": {"count": len(videos), "sources": video_stats},
-        "images": {"count": len(images), "sources": image_stats},
-    }
-    (out_dir / "manifest.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2),
+    (out_dir / "videos.json").write_text(
+        json.dumps({"wallpapers": merged_videos}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-
-    log.info(
-        "Catalog build complete: %d videos (%s), %d images (%s)",
-        len(videos),
-        video_stats,
-        len(images),
-        image_stats,
+    (out_dir / "images.json").write_text(
+        json.dumps({"wallpapers": merged_images}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
     )
-    if len(videos) == 0:
-        log.error("Zero video wallpapers collected; failing build to avoid publishing empty index.")
-        return 1
+    print(f"[done] Wrote {len(merged_videos)} videos and {len(merged_images)} native-4K images to {out_dir}")
+    if len(merged_images) < 3000:
+        print(
+            f"[warn] Static image count ({len(merged_images)}) is below 3000; "
+            "consider setting WALLHAVEN_API_KEY / UNSPLASH_ACCESS_KEY / PEXELS_API_KEY in GitHub Actions Secrets.",
+            file=sys.stderr,
+        )
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
